@@ -1,0 +1,5 @@
+const fs=require('node:fs');const vm=require('node:vm');const path=require('node:path');const ts=require('typescript');
+const root=path.resolve(__dirname,'..');
+function load(name){const module={exports:{}};const code=ts.transpileModule(fs.readFileSync(path.join(root,'src/lib',name+'.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,esModuleInterop:true,target:ts.ScriptTarget.ES2022}}).outputText;vm.runInNewContext(code,{module,exports:module.exports,require:(id)=>{if(id==='./assetCardTemplates.json')return JSON.parse(fs.readFileSync(path.join(root,'src/lib/assetCardTemplates.json'),'utf8'));if(id==='./assetStandards')return load('assetStandards');throw new Error('Unexpected template dependency '+id)}},{filename:name});return module.exports;}
+const manifest=load('assetPromptCompiler').assetPromptTemplateManifest();if(!manifest?.version||!manifest?.templates)throw new Error('Invalid asset template manifest');
+const dest=path.join(root,'server/prompts/asset-prompt-templates.json');fs.writeFileSync(dest+'.tmp',JSON.stringify(manifest,null,2)+'\n');fs.renameSync(dest+'.tmp',dest);

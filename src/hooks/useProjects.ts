@@ -6,6 +6,16 @@ import {
 } from "../lib/api";
 import type { Project, ProjectStage } from "../types";
 
+const SELECTED_PROJECT_KEY = "mingyan-ai.current-project.v1";
+
+function storedProjectId() {
+  try {
+    return localStorage.getItem(SELECTED_PROJECT_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 interface NewProjectInput {
   name: string;
   description: string;
@@ -13,7 +23,7 @@ interface NewProjectInput {
 
 export function useProjects() {
   const [projects, setProjects] = useState<Project[]>([]);
-  const [currentProjectId, setCurrentProjectId] = useState("");
+  const [currentProjectId, setCurrentProjectId] = useState(storedProjectId);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -24,7 +34,9 @@ export function useProjects() {
       .then((loadedProjects) => {
         if (!active) return;
         setProjects(loadedProjects);
-        setCurrentProjectId(loadedProjects[0]?.id ?? "");
+        setCurrentProjectId((selected) => loadedProjects.some((project) => project.id === selected)
+          ? selected
+          : loadedProjects[0]?.id ?? "");
       })
       .catch((loadError: unknown) => {
         if (!active) return;
@@ -38,6 +50,15 @@ export function useProjects() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!currentProjectId) return;
+    try {
+      localStorage.setItem(SELECTED_PROJECT_KEY, currentProjectId);
+    } catch {
+      // Project data remains available when browser storage is disabled.
+    }
+  }, [currentProjectId]);
 
   const currentProject = projects.find((project) => project.id === currentProjectId) ?? projects[0];
 

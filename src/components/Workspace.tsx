@@ -2,6 +2,7 @@ import {
   Box,
   ChevronRight,
   CircleCheck,
+  CircleAlert,
   Clapperboard,
   Cpu,
   FileText,
@@ -13,6 +14,7 @@ import {
   Video,
 } from "lucide-react";
 import { useEffect, useState, type ComponentType } from "react";
+import { latestVideoBatch } from "../lib/videoBatchProgress";
 import { getProjectTasks } from "../lib/api";
 import type { Project, ProjectStage, ProjectTask } from "../types";
 
@@ -69,24 +71,31 @@ export function Workspace({
   imageModelConfigured,
   videoModelConfigured,
 }: WorkspaceProps) {
-  const [latestTask, setLatestTask] = useState<ProjectTask | null>(null);
-
+  const [tasks, setTasks] = useState<ProjectTask[]>([]);
+  const [tasksLoading, setTasksLoading] = useState(true);
+  const [tasksError, setTasksError] = useState(false);
+  const latestTask = tasks[0];
+  const latestBatch = latestVideoBatch(tasks);
+  const statusLabels: Record<ProjectTask["status"], string> = {
+    queued: "排队中", running: "生成中", completed: "已完成", failed: "失败", interrupted: "已中断",
+  };
+  const taskComplete = latestTask?.status === "completed" && !latestTask.holdReason;
+  const taskWarning = !!latestTask && (!!latestTask.holdReason || latestTask.status === "failed" || latestTask.status === "interrupted");
   useEffect(() => {
-    if (!currentProject) {
-      setLatestTask(null);
-      return;
-    }
+    if (!currentProject) { setTasks([]); setTasksLoading(false); return; }
     let active = true;
-    getProjectTasks(currentProject.id)
-      .then((tasks) => {
-        if (active) setLatestTask(tasks[0] ?? null);
-      })
-      .catch(() => {
-        if (active) setLatestTask(null);
-      });
-    return () => {
-      active = false;
-    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function load() {
+      try {
+        const next = await getProjectTasks(currentProject!.id);
+        if (!active) return;
+        setTasks(next); setTasksError(false);
+        if (next.some((task) => task.status === "queued" || task.status === "running")) timer = setTimeout(() => void load(), 2000);
+      } catch { if (active) setTasksError(true); }
+      finally { if (active) setTasksLoading(false); }
+    }
+    void load();
+    return () => { active = false; clearTimeout(timer); };
   }, [currentProject?.id]);
 
   return (
@@ -204,16 +213,18 @@ export function Workspace({
           </div>
           <div className="activity-list">
             <div className="activity-row">
-              <span className={latestTask ? "activity-icon" : "activity-icon running"}>
-                {latestTask ? <CircleCheck size={15} /> : <Play size={14} />}
+              <span className={`activity-icon${taskWarning || tasksError ? " warning" : taskComplete ? "" : " running"}`}>
+                {taskWarning || tasksError ? <CircleAlert size={15} /> : taskComplete ? <CircleCheck size={15} /> : <Play size={14} />}
               </span>
-              <span>{latestTask?.title ?? "等待开始第一个生成任务"}</span>
-              <em>{latestTask ? "已完成" : "空闲"}</em>
+              <span>{tasksError ? "任务状态读取失败，请查看任务中心" : tasksLoading ? "正在读取任务状态…" : latestTask?.title ?? "等待开始第一个生成任务"}</span>
+              <em className={taskWarning ? "warning" : undefined}>{tasksError ? "读取失败" : tasksLoading ? "读取中" : latestTask ? (latestTask.holdReason ? "已暂停" : statusLabels[latestTask.status]) : "空闲"}</em>
             </div>
             <div className="activity-row">
-              <span className="activity-icon"><CircleCheck size={15} /></span>
-              <span>项目数据已保存到本机</span>
-              <em>已完成</em>
+              <span className={`activity-icon${latestBatch && latestBatch.completed === latestBatch.total ? "" : " running"}`}>
+                {latestBatch && latestBatch.completed === latestBatch.total ? <CircleCheck size={15} /> : <Video size={15} />}
+              </span>
+              <span>{tasksError ? "本批视频进度暂不可用" : tasksLoading ? "正在读取本批进度…" : latestBatch ? "最近一批视频已完成" : "本项目暂无视频任务"}</span>
+              <em>{tasksError || tasksLoading ? "—" : latestBatch ? `${latestBatch.completed}/${latestBatch.total}` : "—"}</em>
             </div>
           </div>
         </section>

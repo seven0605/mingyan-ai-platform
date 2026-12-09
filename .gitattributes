@@ -1,0 +1,3 @@
+# Preserve original user template bytes, including mixed line endings and Markdown breaks.
+server/prompts/user-live-action-h3-v5.txt -text whitespace=-blank-at-eol
+server/prompts/asset-card-director/** whitespace=-blank-at-eol

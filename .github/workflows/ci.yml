@@ -22,11 +22,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: pnpm install --frozen-lockfile
+      - run: pnpm test:source-text
       - run: pnpm typecheck
       - run: pnpm build
       - if: runner.os == 'Windows'
-        name: Validate PowerShell scripts
-        shell: pwsh
+        name: Validate Windows PowerShell 5.1 scripts
+        shell: powershell
         run: |
           $AllErrors = @()
           Get-ChildItem scripts\*.ps1 | ForEach-Object {

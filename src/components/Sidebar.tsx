@@ -58,6 +58,7 @@ export function Sidebar({ activePage, onNavigate }: SidebarProps) {
               className={activePage === id ? "nav-item active" : "nav-item"}
               type="button"
               onClick={() => onNavigate(id)}
+              aria-label={label}
               aria-current={activePage === id ? "page" : undefined}
             >
               <Icon size={19} strokeWidth={1.8} />

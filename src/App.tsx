@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { ApiSettings } from "./components/ApiSettings";
 import { AssetWorkspace } from "./components/AssetWorkspace";
 import { CreateProjectDialog } from "./components/CreateProjectDialog";
+import { PromptTemplates } from "./components/PromptTemplates";
+import { ExportWorkspace } from "./components/ExportWorkspace";
 import { PlaceholderPage } from "./components/PlaceholderPage";
 import { Sidebar } from "./components/Sidebar";
 import { SourceEditor } from "./components/SourceEditor";
@@ -41,8 +43,22 @@ const PAGE_TITLES: Record<Exclude<PageId, "workspace" | "source">, string> = {
   export: "成片导出",
 };
 
+function pageFromUrl(): PageId {
+  const page = window.location.hash.slice(1);
+  return page === "workspace" || page === "source" || Object.hasOwn(PAGE_TITLES, page) ? page as PageId : "workspace";
+}
+
 export default function App() {
-  const [activePage, setActivePage] = useState<PageId>("workspace");
+  const [activePage, setActivePageState] = useState<PageId>(pageFromUrl);
+  function navigatePage(page: PageId) {
+    setActivePageState(page);
+    if (window.location.hash !== `#${page}`) window.location.hash = page;
+  }
+  useEffect(() => {
+    const followUrl = () => setActivePageState(pageFromUrl());
+    window.addEventListener("hashchange", followUrl);
+    return () => window.removeEventListener("hashchange", followUrl);
+  }, []);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [textModelSettings, setTextModelSettings] = useState<TextModelSettings | null>(null);
   const [imageModelSettings, setImageModelSettings] = useState<ImageModelSettings | null>(null);
@@ -90,11 +106,12 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      <Sidebar activePage={activePage} onNavigate={setActivePage} />
+      <Sidebar activePage={activePage} onNavigate={navigatePage} />
       <div className="app-main">
-        <TopBar onSettings={() => setActivePage("api")} />
+        <TopBar onSettings={() => navigatePage("api")} />
         {activePage === "workspace" ? (
           <Workspace
+            key={currentProject?.id ?? "no-project"}
             projects={projects}
             currentProject={currentProject}
             loading={loading}
@@ -102,21 +119,22 @@ export default function App() {
             onCreateProject={() => setCreateDialogOpen(true)}
             onSelectProject={selectProject}
             onUpdateStage={updateStage}
-            onContinueProject={() => setActivePage("source")}
-            onOpenApiSettings={() => setActivePage("api")}
-            onOpenTasks={() => setActivePage("tasks")}
+            onContinueProject={() => navigatePage("source")}
+            onOpenApiSettings={() => navigatePage("api")}
+            onOpenTasks={() => navigatePage("tasks")}
             textModelConfigured={textModelSettings?.configured ?? false}
             imageModelConfigured={imageModelSettings?.configured ?? false}
             videoModelConfigured={videoBackendSettings?.configured ?? false}
           />
         ) : activePage === "source" ? (
           <SourceEditor
+            key={currentProject?.id ?? "no-project"}
             project={currentProject}
-            onBack={() => setActivePage("workspace")}
+            onBack={() => navigatePage("workspace")}
             onCreateProject={() => setCreateDialogOpen(true)}
             onAdvanceToStoryboard={async () => {
               await updateStage("storyboard");
-              setActivePage("storyboard");
+              navigatePage("storyboard");
             }}
           />
         ) : activePage === "api" ? (
@@ -160,40 +178,53 @@ export default function App() {
           />
         ) : activePage === "storyboard" ? (
           <StoryboardWorkspace
+            key={currentProject?.id ?? "no-project"}
             project={currentProject}
-            onBack={() => setActivePage("workspace")}
-            onOpenScreenplay={() => setActivePage("source")}
+            defaultTargetModel={videoBackendSettings?.activeBackend === "comfyui"
+              ? comfyUIVideoSettings?.model ?? ""
+              : videoModelSettings?.model ?? ""}
+            onBack={() => navigatePage("workspace")}
+            onOpenScreenplay={() => navigatePage("source")}
+            onOpenAssets={() => navigatePage("assets")}
           />
         ) : activePage === "assets" ? (
           <AssetWorkspace
+            key={currentProject?.id ?? "no-project"}
             project={currentProject}
-            onBack={() => setActivePage("workspace")}
-            onOpenScreenplay={() => setActivePage("source")}
-            onOpenApiSettings={() => setActivePage("api")}
+            onBack={() => navigatePage("workspace")}
+            onOpenScreenplay={() => navigatePage("source")}
+            onOpenApiSettings={() => navigatePage("api")}
             onAssetsReady={() => updateStage("assets")}
             imageModelConfigured={imageModelSettings?.configured ?? false}
           />
         ) : activePage === "video" ? (
           <VideoWorkspace
+            key={currentProject?.id ?? "no-project"}
             project={currentProject}
-            onBack={() => setActivePage("workspace")}
-            onOpenAssets={() => setActivePage("assets")}
-            onOpenApiSettings={() => setActivePage("api")}
-            onOpenTasks={() => setActivePage("tasks")}
+            onBack={() => navigatePage("workspace")}
+            onOpenAssets={() => navigatePage("assets")}
+            onOpenApiSettings={() => navigatePage("api")}
+            onOpenTasks={() => navigatePage("tasks")}
             onPlanReady={() => updateStage("video")}
             videoModelConfigured={videoBackendSettings?.configured ?? false}
             activeVideoBackend={videoBackendSettings?.activeBackend ?? "api"}
           />
+        ) : activePage === "export" ? (
+          <ExportWorkspace key={currentProject?.id ?? "no-project"} project={currentProject} onBack={() => navigatePage("workspace")} onOpenVideo={() => navigatePage("video")} />
+        ) : activePage === "prompts" ? (
+          <PromptTemplates onBack={() => navigatePage("workspace")} />
         ) : activePage === "sync" ? (
           <SyncSettings />
         ) : activePage === "tasks" ? (
           <TaskCenter
+            key={currentProject?.id ?? "no-project"}
             project={currentProject}
-            onBack={() => setActivePage("workspace")}
-            onOpenAssets={() => setActivePage("assets")}
+            onBack={() => navigatePage("workspace")}
+            onOpenAssets={() => navigatePage("assets")}
+            onOpenExport={() => navigatePage("export")}
           />
         ) : (
-          <PlaceholderPage title={PAGE_TITLES[activePage]} onBack={() => setActivePage("workspace")} />
+          <PlaceholderPage title={PAGE_TITLES[activePage]} onBack={() => navigatePage("workspace")} />
         )}
       </div>
       <CreateProjectDialog

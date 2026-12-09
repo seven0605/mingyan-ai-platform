@@ -17,3 +17,6 @@ node_modules/
 data/
 .idea/
 .vscode/
+
+# Local manuscripts and reports are not application source.
+/*.docx

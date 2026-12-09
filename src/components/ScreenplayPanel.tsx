@@ -18,6 +18,8 @@ interface ScreenplayPanelProps {
   saving: boolean;
   approving: boolean;
   refiningEpisode: number | null;
+  batchRefining: boolean; batchRefineProgress: { done: number; total: number };
+  onRefineBatch: () => Promise<void>;
   onSave: (screenplay: Screenplay) => Promise<void>;
   onApprove: () => Promise<void>;
   onRefineEpisode: (episodeNumber: number) => Promise<void>;
@@ -38,12 +40,25 @@ function formatGeneratedAt(value: string) {
   }).format(new Date(value));
 }
 
+function readableContinuity(note: string): string {
+  const start = note.indexOf('{');
+  if (start < 0) return note;
+  try {
+    const data = JSON.parse(note.slice(start)) as Record<string, unknown>;
+    const fields = [['timeAndPlace', '时间地点'], ['characterStates', '人物状态'], ['relationships', '关系'],
+      ['knownInformation', '知情状态'], ['props', '道具'], ['unresolvedThreads', '未解决伏笔']];
+    const parts = fields.flatMap(([key, label]) => typeof data[key] === 'string' ? [`${label}：${data[key]}`]
+      : Array.isArray(data[key]) && data[key].every((v: unknown) => typeof v === 'string') ? [`${label}：${data[key].join('；')}`] : []);
+    return parts.length ? note.slice(0, start) + parts.join('；') : note;
+  } catch { return note; }
+}
+
 export function ScreenplayPanel({
   screenplay,
   stale,
   saving,
   approving,
-  refiningEpisode,
+  refiningEpisode, batchRefining, batchRefineProgress, onRefineBatch,
   onSave,
   onApprove,
   onRefineEpisode,
@@ -149,9 +164,9 @@ export function ScreenplayPanel({
       <header className="screenplay-heading">
         <div>
           <div className="screenplay-title-line">
-            <h2>逐场剧本</h2>
+            <h2>完整剧本 · 修改与确认</h2>
             <span className={`screenplay-status ${screenplay.status}`}>
-              {screenplay.status === "approved" ? "已人工确认" : "编辑草稿"}
+              {screenplay.sourceScopeIssue ? "原文范围错误 · 旧稿保留" : screenplay.status === "approved" ? "已人工确认" : "编辑草稿"}
             </span>
           </div>
           <p>
@@ -172,7 +187,7 @@ export function ScreenplayPanel({
             </>
           ) : (
             <>
-              <button className="button secondary compact" type="button" disabled={stale || approving} onClick={() => setEditing(true)}>
+              <button className="button secondary compact" type="button" disabled={stale || approving || refiningEpisode !== null || batchRefining} onClick={() => setEditing(true)}>
                 <Pencil size={15} /> 编辑剧本
               </button>
               <button
@@ -180,15 +195,16 @@ export function ScreenplayPanel({
                 type="button"
                 disabled={
                   stale
+                  || Boolean(screenplay.sourceScopeIssue)
                   || saving
                   || approving
+                  || refiningEpisode !== null
                   || screenplay.status === "approved"
-                  || timingOutsideTolerance.length > 0
-                  || fidelityPending.length > 0
+                  || batchRefining
                 }
                 onClick={approveDraft}
               >
-                <BadgeCheck size={15} /> {approving ? "确认中…" : "确认并进入分镜"}
+                <BadgeCheck size={15} /> {approving ? "确认中…" : "确认当前稿并进入分镜"}
               </button>
             </>
           )}
@@ -197,23 +213,27 @@ export function ScreenplayPanel({
 
       <div className="screenplay-workflow-note">
         <div>
-          {editing ? (
+          {screenplay.sourceScopeIssue ? <strong role="alert">{screenplay.sourceScopeIssue} 此处旧稿仅供查阅；以上方正文任务为准，重新出稿后再确认。</strong> : editing ? (
             <span>可修改每条画面、对白、旁白及秒数；保存后由本地服务重新汇总场次与单集时长。</span>
-          ) : timingOutsideTolerance.length > 0 ? (
-            <span>
-              第 {timingOutsideTolerance.map((item) => item.episodeNumber).join("、")} 集尚未进入目标时长 ±10 秒，暂不能确认。
-            </span>
-          ) : fidelityPending.length > 0 ? (
-            <span>
-              第 {fidelityPending.map((item) => item.episodeNumber).join("、")} 集尚未通过原著忠实度复核。
-            </span>
           ) : screenplay.status === "approved" ? (
-            <span>本版已确认，可以进入分镜拆解；再次编辑并保存会恢复为草稿。</span>
+            <span>本版已人工确认，可以制作分镜；再次编辑并保存会恢复为草稿。</span>
           ) : (
-            <span>全部剧集已通过时长与忠实度检查，可以人工确认。</span>
+            <span>本批 {draft.episodes.length} 集已生成，可直接采用当前稿进入分镜。AI复核和压缩为可选项，不影响确认。
+              {timingOutsideTolerance.length > 0 ? ` ${timingOutsideTolerance.length}集估算时长与目标有偏差。` : ''}
+              {fidelityPending.length > 0 ? ' 尚有内容未经AI复核，确认不代表AI检查通过。' : ''}
+            </span>
           )}
           {actionError ? <strong role="alert">{actionError}</strong> : null}
         </div>
+        <details className="screenplay-optional-review"><summary>可选：AI复核与压缩（消耗文本额度）</summary>
+        <div className="screenplay-batch-review">
+          <button className="button secondary compact" disabled={editing || stale || saving || approving || refiningEpisode !== null || screenplay.status === 'approved' || (!fidelityPending.length && !timingOutsideTolerance.length)}
+            onClick={() => { setActionError(null); void onRefineBatch().catch((e: unknown) => setActionError(e instanceof Error ? e.message : '整批复核中断')); }}>
+            {batchRefining ? `正在整批复核 ${batchRefineProgress.done}/${batchRefineProgress.total} 集…` : '批量AI复核本批（可选，消耗文本额度）'}
+          </button>
+          {batchRefining ? <div role="status"><progress aria-label="整批复核进度" max={batchRefineProgress.total || 1} value={batchRefineProgress.done} />
+            <small>已保存 {batchRefineProgress.done}/{batchRefineProgress.total} 集复核结果；当前第 {refiningEpisode} 集。失败后已完成结果保留。</small></div> : null}
+          <details><summary>单集复核（可选）</summary>
         <button
           className="button secondary compact screenplay-refine-button"
           type="button"
@@ -231,9 +251,12 @@ export function ScreenplayPanel({
           {refiningEpisode === episode.episodeNumber
             ? `正在定稿第 ${episode.episodeNumber} 集…`
             : Math.abs(episode.estimatedSeconds - episode.targetSeconds) > 10
-              ? "AI压缩并复核本集"
-              : "AI复核本集"}
+              ? "AI压缩并复核本集（消耗文本额度）"
+              : "AI复核本集（消耗文本额度）"}
         </button>
+          </details>
+        </div>
+        </details>
       </div>
 
       <div className="screenplay-episode-tabs" role="tablist" aria-label="剧集选择">
@@ -355,13 +378,13 @@ export function ScreenplayPanel({
         <section>
           <h3><ListChecks size={16} /> 质量与连续性</h3>
           <ul>
-            {episode.qualityNotes.map((note, index) => <li key={`${index}-${note}`}>{note}</li>)}
+            {episode.qualityNotes.map((note, index) => <li key={`${index}-${note}`}>{readableContinuity(note)}</li>)}
             {episode.fidelityNotes.length ? episode.fidelityNotes.map((note, index) => (
               <li className={`fidelity-${episode.fidelityStatus}`} key={`fidelity-${index}-${note}`}>
                 忠实度复核：{note}
               </li>
             )) : <li className="fidelity-unchecked">忠实度复核：尚未执行。</li>}
-            {draft.continuityNotes.map((note, index) => <li key={`continuity-${index}-${note}`}>{note}</li>)}
+            {draft.continuityNotes.map((note, index) => <li key={`continuity-${index}-${note}`}>{readableContinuity(note)}</li>)}
           </ul>
         </section>
       </div>

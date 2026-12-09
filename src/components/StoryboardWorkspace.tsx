@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { SemanticPreview } from "./SemanticPreview";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -12,7 +13,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { generateStoryboard, getScreenplay, getStoryboards, saveStoryboard } from "../lib/api";
+import { generateStoryboard, getScreenplay, getStoryboards, quickBuildStoryboards, saveStoryboard } from "../lib/api";
 import type {
   Project,
   Screenplay,
@@ -24,16 +25,11 @@ import type {
 
 interface StoryboardWorkspaceProps {
   project: Project | null;
+  defaultTargetModel: string;
   onBack: () => void;
   onOpenScreenplay: () => void;
+  onOpenAssets: () => void;
 }
-
-const TARGET_MODELS: Array<{ value: StoryboardTargetModel; label: string }> = [
-  { value: "seedance-2.0", label: "Seedance 2.0" },
-  { value: "sora-2", label: "Sora 2" },
-  { value: "kling-3.0", label: "Kling 3.0" },
-  { value: "veo-3.1", label: "Veo 3.1" },
-];
 
 type StoryboardSegmentTextField = Exclude<
   keyof StoryboardGroup["segments"][number],
@@ -48,16 +44,19 @@ function timeLabel(seconds: number) {
 
 export function StoryboardWorkspace({
   project,
+  defaultTargetModel,
   onBack,
   onOpenScreenplay,
+  onOpenAssets,
 }: StoryboardWorkspaceProps) {
   const [screenplay, setScreenplay] = useState<Screenplay | null>(null);
   const [storyboards, setStoryboards] = useState<Storyboard[]>([]);
   const [selectedEpisode, setSelectedEpisode] = useState(1);
-  const [targetModel, setTargetModel] = useState<StoryboardTargetModel>("seedance-2.0");
+  const [targetModel, setTargetModel] = useState<StoryboardTargetModel>(defaultTargetModel);
   const [aspectRatio, setAspectRatio] = useState<StoryboardAspectRatio>("16:9");
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [quickBuilding, setQuickBuilding] = useState(false);
   const [editingGroup, setEditingGroup] = useState<StoryboardGroup | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -101,7 +100,24 @@ export function StoryboardWorkspace({
   const storyboardIsCurrent = Boolean(
     selectedStoryboard && screenplay && selectedStoryboard.screenplayUpdatedAt === screenplay.updatedAt,
   );
-  const canGenerate = screenplay?.status === "approved" && !generating;
+  const canGenerate = screenplay?.status === "approved" && !loading && !generating && !quickBuilding && Boolean(targetModel.trim());
+  const missingStoryboards = screenplay?.episodes.filter((episode) => !storyboards.some((item) =>
+    item.episodeNumber === episode.episodeNumber && item.screenplayUpdatedAt === screenplay.updatedAt)).length ?? 0;
+
+  async function handleQuickBuild() {
+    if (!project || !screenplay || quickBuilding || generating) return;
+    setQuickBuilding(true); setError(null);
+    try {
+      const saved = await quickBuildStoryboards(project.id, screenplay.updatedAt, targetModel.trim(), aspectRatio);
+      setStoryboards(saved); setEditingGroup(null);
+    } catch (error: unknown) {
+      setError(error instanceof Error ? error.message : '快捷拆镜失败，原有分镜保留');
+    } finally { setQuickBuilding(false); }
+  }
+
+  useEffect(() => {
+    setTargetModel((current) => current || defaultTargetModel);
+  }, [defaultTargetModel]);
 
   useEffect(() => {
     if (!selectedStoryboard) return;
@@ -115,7 +131,7 @@ export function StoryboardWorkspace({
     setError(null);
     try {
       const generated = await generateStoryboard(project.id, selectedEpisode, {
-        targetModel,
+        targetModel: targetModel.trim(),
         aspectRatio,
       });
       setStoryboards((current) => [
@@ -201,7 +217,7 @@ export function StoryboardWorkspace({
           <button className="source-back" type="button" onClick={onBack}>
             <ArrowLeft size={16} /> 返回创作空间
           </button>
-          <h1>工业级分镜工作台</h1>
+          <h1>分镜工作台</h1>
           <p>{project.name} · 已确认剧本转时间码、表演、运镜与视频提示词</p>
         </div>
         <div className="storyboard-heading-status">
@@ -219,12 +235,24 @@ export function StoryboardWorkspace({
           <ShieldCheck size={28} />
           <div>
             <h2>分镜入口已锁定</h2>
-            <p>只有时长与原著忠实度均通过、并人工确认的剧本才能进入分镜。</p>
+            <p>整批采用剧本后即可制作分镜，无需逐集确认；AI复核和压缩是可选项。</p>
           </div>
           <button className="button primary" type="button" onClick={onOpenScreenplay}>返回确认剧本</button>
         </section>
       ) : (
         <>
+          <section className="storyboard-quick-actions" aria-label="整批分镜制作">
+            <div><strong>一键快速拆分整批分镜</strong>
+              <p>从已采用剧本直接拆分时间轴、动作和台词，生成基础视频提示词，不调用模型。已有当前版本分镜会保留。</p>
+              <p role="status">已就绪 {screenplay.episodes.length - missingStoryboards}/{screenplay.episodes.length} 集 · {missingStoryboards ? `待制作 ${missingStoryboards} 集` : '整批分镜已就绪，可继续制作资产'}</p>
+            </div>
+            <div className="screenplay-heading-actions">
+              <button className="button primary" disabled={quickBuilding || generating || missingStoryboards === 0} onClick={() => { void handleQuickBuild(); }}>
+                {quickBuilding ? '正在拆分并保存整批分镜…' : '一键制作全部缺失分镜（不消耗额度）'}</button>
+              <button className="button secondary" disabled={quickBuilding || generating || missingStoryboards > 0} onClick={onOpenAssets}>继续：一键制作资产</button>
+            </div>
+          </section>
+          <SemanticPreview projectId={project.id} episodeNumber={selectedEpisode} onChanged={() => { void getStoryboards(project.id).then(setStoryboards).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "分镜读取失败")); }} />
           <section className="storyboard-controls">
             <div className="storyboard-episode-tabs" aria-label="选择剧集">
               {screenplay.episodes.map((episode) => {
@@ -250,21 +278,24 @@ export function StoryboardWorkspace({
             </div>
             <div className="storyboard-generate-panel">
               <label>
-                <span>目标模型</span>
-                <select value={targetModel} onChange={(event) => setTargetModel(event.target.value as StoryboardTargetModel)}>
-                  {TARGET_MODELS.map((model) => <option key={model.value} value={model.value}>{model.label}</option>)}
-                </select>
+                <span>目标视频模型</span>
+                <input disabled={generating || quickBuilding}
+                  value={targetModel}
+                  onChange={(event) => setTargetModel(event.target.value)}
+                  placeholder="填写自己的视频模型 ID"
+                  maxLength={160}
+                />
               </label>
               <label>
                 <span>画幅</span>
-                <select value={aspectRatio} onChange={(event) => setAspectRatio(event.target.value as StoryboardAspectRatio)}>
+                <select disabled={generating || quickBuilding} value={aspectRatio} onChange={(event) => setAspectRatio(event.target.value as StoryboardAspectRatio)}>
                   <option value="16:9">16:9 横屏</option>
                   <option value="9:16">9:16 竖屏</option>
                 </select>
               </label>
               <button className="button primary" type="button" disabled={!canGenerate} onClick={handleGenerate}>
                 {generating ? <LoaderCircle className="spinning" size={16} /> : selectedStoryboard ? <RefreshCw size={16} /> : <Sparkles size={16} />}
-                {generating ? "正在编排分镜…" : selectedStoryboard ? "重新生成本集" : "生成本集分镜"}
+                {generating ? "正在AI精修分镜…" : "可选：AI精修当前集（消耗文本额度）"}
               </button>
             </div>
           </section>
@@ -274,7 +305,7 @@ export function StoryboardWorkspace({
               <section className="storyboard-summary">
                 <div><Clock3 size={17} /><span>总时长</span><strong>{selectedStoryboard.totalSeconds} 秒</strong></div>
                 <div><Clapperboard size={17} /><span>镜头组</span><strong>{selectedStoryboard.groups.length} 组</strong></div>
-                <div><CheckCircle2 size={17} /><span>结构校验</span><strong>{storyboardIsCurrent ? "已通过" : "剧本已更新"}</strong></div>
+                <div><CheckCircle2 size={17} /><span>分镜状态</span><strong>{!storyboardIsCurrent ? "剧本已更新" : selectedStoryboard.model === 'local-screenplay-compiler-v1' ? "本地快捷草稿" : "结构校验通过"}</strong></div>
                 <p>{selectedStoryboard.styleBible}</p>
               </section>
 

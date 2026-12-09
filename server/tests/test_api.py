@@ -11,6 +11,8 @@ from server.app import (
     VideoProductionPlanItem,
     apply_h3_continuity_override,
     asset_aspect_ratio,
+    asset_standard_signature,
+    AssetStandardSettings,
     build_video_batch_prompt,
     comfyui_history_error,
     create_app,
@@ -181,7 +183,8 @@ def test_video_plan_items_pack_into_thirty_second_requests() -> None:
     second_episode = item(1, 15).model_copy(
         update={"id": "e2-g1", "episodeNumber": 2}
     )
-    assert "同一集" in h3_batch_sequence_error([item(1, 15), second_episode])
+    assert h3_batch_sequence_error([item(1, 15), second_episode]) == ""
+    assert "不能跳过" in h3_batch_sequence_error([item(1,15), second_episode], [item(1,15),item(2,15),second_episode])
     h3_prompt = build_video_batch_prompt(
         [item(1, 15)], request_seconds=15, model_name="MiniMax H3"
     )
@@ -189,51 +192,21 @@ def test_video_plan_items_pack_into_thirty_second_requests() -> None:
     assert "15-30秒" not in h3_prompt
 
 
-def test_h3_reference_slots_prioritize_distinct_state_images_and_pad() -> None:
+def test_h3_reference_slots_preserve_every_character_without_repeat_padding() -> None:
+    import pytest
     references = [
-        {"logicalId": "identity:a", "role": "identity", "name": "甲"},
-        {"logicalId": "state:a", "role": "state", "name": "甲"},
-        {"logicalId": "identity:b", "role": "identity", "name": "乙"},
-        {"logicalId": "state:b", "role": "state", "name": "乙"},
-        {"logicalId": "state:c", "role": "state", "name": "场景"},
+        dict(logicalId="a", role="state", name="甲", assetKind="character"),
+        dict(logicalId="b", role="state", name="乙", assetKind="character"),
+        dict(logicalId="c", role="state", name="丙", assetKind="character"),
+        dict(logicalId="scene", role="state", name="场景", assetKind="scene"),
     ]
-    selected = fit_h3_references(references, 4)
-    assert [item["logicalId"] for item in selected] == [
-        "state:a",
-        "state:b",
-        "state:c",
-        "identity:a",
-    ]
-    padded = fit_h3_references([references[1]], 2)
-    assert padded[0]["logicalId"] == "state:a"
-    assert padded[1]["logicalId"] == "state:a:repeat-2"
-    prioritized = fit_h3_references(references, 2, "乙走向场景")
-    assert [item["logicalId"] for item in prioritized] == ["state:b", "state:c"]
-    continuity = {"logicalId": "continuity:g1", "role": "continuity", "name": "终帧"}
-    continued = fit_h3_references([*references, continuity], 4)
-    assert [item["logicalId"] for item in continued] == [
-        "continuity:g1",
-        "state:a",
-        "state:b",
-        "state:c",
-    ]
-
-    cross_scene = fit_h3_references(
-        [
-            {"logicalId": "state:a", "role": "state", "name": "甲", "assetKind": "character"},
-            {"logicalId": "state:b", "role": "state", "name": "乙", "assetKind": "character"},
-            {"logicalId": "state:c", "role": "state", "name": "丙", "assetKind": "character"},
-            {"logicalId": "state:d", "role": "state", "name": "群演", "assetKind": "character"},
-            {"logicalId": "state:scene", "role": "state", "name": "新场景", "assetKind": "scene"},
-        ],
-        4,
-    )
-    assert [item["logicalId"] for item in cross_scene] == [
-        "state:a",
-        "state:b",
-        "state:c",
-        "state:scene",
-    ]
+    with pytest.raises(ValueError, match="参考位不足"):
+        fit_h3_references(references, 2, "乙走向场景")
+    assert fit_h3_references(references, 9) == references
+    assert fit_h3_references(references[:1], 2) == references[:1]
+    continuity = dict(logicalId="end", role="continuity", name="终帧")
+    selected = fit_h3_references([*references, continuity], 5)
+    assert selected == [continuity, *references]
 
 
 def test_h3_terminal_frame_is_used_only_when_scene_asset_matches() -> None:
@@ -741,6 +714,9 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         }
 
     def model_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/openapi.json":
+            assert "Authorization" not in request.headers
+            return httpx.Response(404)
         if request.url.host == "cdn.example.com":
             return httpx.Response(
                 200,
@@ -1086,7 +1062,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert connection.status_code == 200
         assert connection.json()["connected"] is True
         assert connection.json()["model"] == "example-chat"
-        assert connection.json()["message"] == "鉴权成功，模型可用"
+        assert "鉴权成功" in connection.json()["message"] and "未提供免费渠道预检" in connection.json()["message"]
 
         empty_image_settings = client.get("/api/settings/image-model")
         assert empty_image_settings.status_code == 200
@@ -1102,7 +1078,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         )
         assert configured_image.status_code == 200
         assert configured_image.json() == {
-            "provider": "buming-openai-compatible",
+            "provider": "openai-compatible",
             "baseUrl": "https://example.com/v1",
             "model": "tt-image-2.5",
             "hasCredential": True,
@@ -1133,7 +1109,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         )
         assert configured_video.status_code == 200
         assert configured_video.json() == {
-            "provider": "shuikule-openai-compatible",
+            "provider": "openai-compatible",
             "baseUrl": "https://shuikule.top/v1",
             "model": "BD Seedance2.5",
             "hasCredential": True,
@@ -1181,7 +1157,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         analysis = client.post(f"/api/projects/{project['id']}/analysis")
         assert analysis.status_code == 200
         analysis_data = analysis.json()
-        assert analysis_data["engine"] == "local-v1"
+        assert analysis_data["engine"] == "local-v2"
         assert len(analysis_data["plotNodes"]) == 2
         assert {item["name"] for item in analysis_data["characters"]} >= {
             "云子姝",
@@ -1223,7 +1199,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert blocked_stage.status_code == 409
         blocked_storyboard = client.post(
             f"/api/projects/{project['id']}/storyboards/1",
-            json={"targetModel": "seedance-2.0", "aspectRatio": "16:9"},
+            json={"targetModel": "seedance-2.0", "aspectRatio": "16:9", "segmentationVersion": "legacy-fixed-v1"},
         )
         assert blocked_storyboard.status_code == 409
 
@@ -1305,9 +1281,9 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
 
         storyboard = client.post(
             f"/api/projects/{project['id']}/storyboards/1",
-            json={"targetModel": "seedance-2.0", "aspectRatio": "16:9"},
+            json={"targetModel": "seedance-2.0", "aspectRatio": "16:9", "segmentationVersion": "legacy-fixed-v1"},
         )
-        assert storyboard.status_code == 200
+        assert storyboard.status_code == 200, storyboard.text
         storyboard_data = storyboard.json()
         assert storyboard_data["episodeNumber"] == 1
         assert storyboard_data["totalSeconds"] == 110
@@ -1417,7 +1393,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         )
         yun_zishu["referencePrompt"] = "【角色资产卡｜云子姝】按手绘3渲2固定四宫格规则生成"
         yun_zishu["promptStandardSignature"] = (
-            "handpainted-3d2d|ming|2026-11-04.8"
+            asset_standard_signature(AssetStandardSettings(visualStandard="handpainted-3d2d",costumeEra="ming"))
         )
         original_prompt = yun_zishu["referencePrompt"]
         yun_zishu["visualAnchor"] = "冷白肤色、素白中衣、长发凌乱、目光冷厉"
@@ -1484,6 +1460,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
             "type": "asset-image",
             "status": "completed",
             "title": "云子姝参考图 V1",
+            "holdReason": "",
             "assetId": yun_zishu_id,
             "assetKind": "character",
             "providerTaskId": "image-task-1",
@@ -1632,7 +1609,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         xiao_yunheng["continuityNotes"] = "脸型、五官、服装纹样保持一致"
         xiao_yunheng["referencePrompt"] = "【角色资产卡｜萧云衡】完整提示词"
         xiao_yunheng["promptStandardSignature"] = (
-            "handpainted-3d2d|ming|2026-11-04.8"
+            asset_standard_signature(AssetStandardSettings(visualStandard="handpainted-3d2d",costumeEra="ming"))
         )
         saved_video_assets = client.put(
             f"/api/projects/{project['id']}/assets",
@@ -1770,7 +1747,7 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert source["title"] == "测试原文"
         assert source["chapterCount"] == 2
         analysis = client.get(f"/api/projects/{projects[0]['id']}/analysis").json()
-        assert analysis["engine"] == "local-v1"
+        assert analysis["engine"] == "local-v2"
         assert len(analysis["plotNodes"]) == 2
         script_plan = client.get(f"/api/projects/{projects[0]['id']}/script-plan").json()
         assert script_plan["title"] == "凤掌九天"
@@ -1911,7 +1888,7 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
                 "name": "角色甲",
                 "status": "confirmed",
                 "referencePrompt": "角色甲完整提示词",
-                "promptStandardSignature": "live-action|auto|2026-11-04.8",
+                "promptStandardSignature": asset_standard_signature(AssetStandardSettings()),
             },
             {
                 "id": second_asset_id,
@@ -1919,7 +1896,7 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
                 "name": "场景乙",
                 "status": "confirmed",
                 "referencePrompt": "场景乙完整提示词",
-                "promptStandardSignature": "live-action|auto|2026-11-04.8",
+                "promptStandardSignature": asset_standard_signature(AssetStandardSettings()),
             },
         ]
         plan = {
@@ -2037,3 +2014,10 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
         assert resumed_task["providerTaskId"] == "provider-task-existing"
         library = client.get(f"/api/projects/{project['id']}/assets").json()
         assert [len(item["referenceImages"]) for item in library["items"]] == [2, 1]
+
+
+def test_h3_language_prefix_does_not_break_verbatim_dialogue_across_picture_cuts():
+    required=['请在这里等我，我马上回来。']
+    assert h3_dialogue_contract_valid('<d>[Chinese] 请在这里等我，</d><d>[Chinese] 我马上回来。</d>',required)
+    assert not h3_dialogue_contract_valid('<d>[Chinese] 请在这里等我，</d><d>[Chinese] 他马上回来。</d>',required)
+    assert h3_dialogue_contract_valid('<d>[Chinese] [Chinese]是原话。</d>',['[Chinese]是原话。'])

@@ -1,7 +1,22 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from typing import Any
+
+
+def canonical_source_reference(value: str, allowed: list[str]) -> str | None:
+    def normalize(text):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lstrip("\ufeff")).casefold()
+    if value in allowed:
+        return value
+    key = normalize(value)
+    matches = [ref for ref in allowed if normalize(ref) == key]
+    # A bare chapter number is safe to expand only if it names ONE allowed chapter.
+    if not matches and re.fullmatch(r"(?:第[0-9零〇一二三四五六七八九十百千万两]+[章节回卷部]|chapter[0-9]+)", key):
+        matches = [ref for ref in allowed if normalize(ref).startswith(key)]
+    return matches[0] if len(matches) == 1 else None
 
 
 SYSTEM_PROMPT = """你是明琰AI平台的小说改编编剧。你的任务是把用户提供的小说原文和已确认的剧本策划，转换为可以继续拆分镜的逐场短剧剧本。
@@ -142,12 +157,15 @@ def build_screenplay_refinement_messages(
     source_range: str,
     episode: dict[str, Any],
     target_seconds: int,
+    allowed_source_refs: list[str] | None = None,
 ) -> list[dict[str, str]]:
     user_prompt = f"""请压缩并复核以下单集剧本。
 
 项目标题：{title}
 原文范围：{source_range}
 目标时长：{target_seconds}秒（合格范围 {target_seconds - 10}—{target_seconds + 10} 秒）
+允许的章节标注：{json.dumps(allowed_source_refs or [], ensure_ascii=False)}
+sourceRefs及每条sourceRef必须逐字采用上面的完整标题，不缩写、不重命名，不借用范围之外的章节。
 
 小说原文：
 <source>

@@ -1,5 +1,5 @@
-import { compileAssetPrompt } from "../src/lib/assetPromptCompiler";
-import { assetStandardSignature } from "../src/lib/assetStandards";
+import { assetStandardSignature } from "../src/lib/assetStandards.ts";
+import type { AssetBatchPlan, AssetLibrary } from "../src/types.ts";
 
 const [, , projectId, ...requestedNames] = process.argv;
 
@@ -7,61 +7,39 @@ if (!projectId || requestedNames.length === 0) {
   throw new Error("Usage: prepare-asset-batch <project-id> <asset-name> [...]");
 }
 
-const apiRoot = "http://127.0.0.1:8000";
-const standard = {
-  visualStandard: "live-action",
-  costumeEra: "ming",
-} as const;
+const apiRoot = (process.env.MINGYAN_API_URL ?? "http://127.0.0.1:8000").replace(/\/$/, "");
 
-async function request(path: string, init?: RequestInit) {
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${apiRoot}${path}`, init);
   if (!response.ok) {
     throw new Error(`${response.status} ${await response.text()}`);
   }
-  return response.json();
+  return response.json() as Promise<T>;
 }
 
-const library = await request(`/api/projects/${projectId}/assets`);
+const library = await request<AssetLibrary | null>(`/api/projects/${projectId}/assets`);
 if (!library) throw new Error("Asset library is missing");
 
-const signature = assetStandardSignature(standard);
-const requested = new Set(requestedNames);
-const anchorOverrides: Record<string, string> = {
-  "司沧的长刀": "明代军用长刀，玄黑木质刀鞘，低调哑光铜制护手与刀镡，刀身修长锋利，尺寸适合成年男性腰佩实战；不得使用日式刀镡、弧度或现代合金装饰。",
-};
-const preparedItems = library.items.map((item: any) => {
-  const normalized = requested.has(item.name) && !item.visualAnchor.trim()
-    ? { ...item, visualAnchor: anchorOverrides[item.name] ?? `${item.name}的历史写实形制与材质细节` }
-    : item;
-  return {
-    ...normalized,
-    referencePrompt: compileAssetPrompt(normalized, standard).prompt,
-    promptStandardSignature: signature,
-    status: requested.has(item.name) || item.referenceImages.length ? "confirmed" : "draft",
-  };
+const assetsByName = new Map(library.items.map((item) => [item.name, item]));
+const signature = assetStandardSignature(library.standard);
+const assetIds = [...new Set(requestedNames)].map((name) => {
+  const asset = assetsByName.get(name);
+  if (!asset) throw new Error(`Missing asset: ${name}`);
+  if (asset.status !== "confirmed") throw new Error(`Confirm this asset in the workbench first: ${name}`);
+  if (asset.promptStandardSignature !== signature) throw new Error(`Review and confirm the current prompt first: ${name}`);
+  return asset.id;
 });
 
-const saved = await request(`/api/projects/${projectId}/assets`, {
-  method: "PUT",
-  headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ standard, items: preparedItems }),
-});
-const assetsByName = new Map(saved.items.map((item: any) => [item.name, item]));
-const missing = requestedNames.filter((name) => !assetsByName.has(name));
-if (missing.length) throw new Error(`Missing assets: ${missing.join(", ")}`);
-
-const plan = await request(`/api/projects/${projectId}/assets/batch-plan`, {
+const plan = await request<AssetBatchPlan>(`/api/projects/${projectId}/assets/batch-plan`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({
-    assetIds: requestedNames.map((name) => (assetsByName.get(name) as any).id),
-  }),
+  body: JSON.stringify({ assetIds }),
 });
 
 console.log(JSON.stringify({
-  standard: saved.standard,
-  totalAssets: saved.items.length,
-  selected: plan.items.map((item: any) => ({
+  standard: library.standard,
+  totalAssets: library.items.length,
+  selected: plan.items.map((item) => ({
     name: item.name,
     kind: item.assetKind,
     aspectRatio: item.aspectRatio,

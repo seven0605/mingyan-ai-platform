@@ -13,6 +13,7 @@ import {
   Video,
   X,
 } from "lucide-react";
+import { VideoBatchProgress } from "./VideoBatchProgress";
 import { getProjectTasks, resumeProjectTasks, retryProjectTask } from "../lib/api";
 import type { Project, ProjectTask } from "../types";
 
@@ -20,6 +21,7 @@ interface TaskCenterProps {
   project?: Project;
   onBack: () => void;
   onOpenAssets: () => void;
+  onOpenExport: () => void;
 }
 
 type TaskFilter = "all" | "image" | "video";
@@ -48,7 +50,7 @@ function formatTaskTime(value: string) {
   }).format(new Date(value));
 }
 
-export function TaskCenter({ project, onBack, onOpenAssets }: TaskCenterProps) {
+export function TaskCenter({ project, onBack, onOpenAssets, onOpenExport }: TaskCenterProps) {
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
   const [filter, setFilter] = useState<TaskFilter>("all");
   const [loading, setLoading] = useState(false);
@@ -93,6 +95,8 @@ export function TaskCenter({ project, onBack, onOpenAssets }: TaskCenterProps) {
   const completedCount = tasks.filter((task) => task.status === "completed").length;
   const activeCount = tasks.filter((task) => task.status === "queued" || task.status === "running").length;
   const failedCount = tasks.filter((task) => task.status === "failed").length;
+  const failedBatchIds = new Set(tasks.filter((task) => task.type === "video" && task.status === "failed").map((task) => task.batchId));
+  const resumableCount = tasks.filter((task) => task.status === "interrupted" && !task.holdReason && !(task.type === "video" && failedBatchIds.has(task.batchId))).length;
   const interruptedCount = tasks.filter((task) => task.status === "interrupted").length;
 
   const handleRetry = async (task: ProjectTask) => {
@@ -134,7 +138,7 @@ export function TaskCenter({ project, onBack, onOpenAssets }: TaskCenterProps) {
           <p>集中查看图像与视频生成记录；刷新和预览不会调用模型或消耗额度。</p>
         </div>
         <div className="task-heading-actions">
-          {interruptedCount ? (
+          {resumableCount ? (
             <button className="button primary compact" type="button" onClick={handleResume} disabled={actingId !== null}>
               {actingId === "resume" ? <LoaderCircle className="spinning" size={15} /> : <RotateCcw size={15} />}
               恢复队列（可能消耗额度）
@@ -155,6 +159,8 @@ export function TaskCenter({ project, onBack, onOpenAssets }: TaskCenterProps) {
         </section>
       ) : (
         <>
+          <VideoBatchProgress tasks={tasks} busy={actingId !== null} onRetry={(task) => void handleRetry(task)} />
+          {tasks.some((task) => task.type === "video") ? <button className="button secondary" type="button" onClick={onOpenExport}>查看成片与本地拼接进度</button> : null}
           <section className="task-summary" aria-label="任务统计">
             <div><span>全部任务</span><strong>{tasks.length}</strong></div>
             <div><span>已完成</span><strong>{completedCount}</strong></div>
@@ -199,13 +205,13 @@ export function TaskCenter({ project, onBack, onOpenAssets }: TaskCenterProps) {
                     </div>
                     <span className={`task-status ${task.status}`}>
                       <StatusIcon className={task.status === "running" ? "spinning" : ""} size={14} />
-                      {statusMeta.label}
+                      {task.holdReason ? (task.status === "completed" ? "已生成·待重制" : "人物核验暂停") : task.status === "interrupted" && failedBatchIds.has(task.batchId) ? "等待前序修复" : statusMeta.label}
                     </span>
                     <div className="task-model-cell"><strong>{task.model}</strong><span>{task.providerTaskId || "无服务商任务号"}</span></div>
                     <span className="task-time"><Clock3 size={13} /> {formatTaskTime(task.createdAt)}</span>
                     {task.status === "completed" && task.resultUrl ? (
                       <button className="task-preview-button" type="button" onClick={() => setPreviewTask(task)}>查看结果</button>
-                    ) : task.status === "failed" ? (
+                    ) : task.status === "failed" && !task.holdReason ? (
                       <button className="task-preview-button retry" type="button" disabled={actingId !== null} onClick={() => handleRetry(task)}>
                         {actingId === task.id ? "重试中…" : "重试（消耗额度）"}
                       </button>

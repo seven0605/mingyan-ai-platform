@@ -36,6 +36,7 @@ export interface AnalysisCandidate {
   name: string;
   mentions: number;
   chapters: number[];
+  evidence?: string;
 }
 
 export interface PlotNode {
@@ -54,6 +55,8 @@ export interface StoryAnalysis {
   characters: AnalysisCandidate[];
   scenes: AnalysisCandidate[];
   plotNodes: PlotNode[];
+  coverage?: { processedCharacters: number; totalCharacters: number; processedChapters: number; totalChapters: number;
+    chapterStart: number; chapterEnd: number; semanticAnalysis: false; candidateLimit: null } | null;
 }
 
 export interface TextModelSettings {
@@ -73,7 +76,7 @@ export interface TextModelConnection {
 }
 
 export interface ImageModelSettings {
-  provider: "buming-openai-compatible";
+  provider: "openai-compatible";
   baseUrl: string;
   model: string;
   hasCredential: boolean;
@@ -83,7 +86,7 @@ export interface ImageModelSettings {
 }
 
 export interface VideoModelSettings {
-  provider: "shuikule-openai-compatible";
+  provider: "openai-compatible";
   baseUrl: string;
   model: string;
   hasCredential: boolean;
@@ -216,6 +219,8 @@ export interface ScreenplayEpisode {
 }
 
 export interface Screenplay {
+  sourceScopeIssue?: string | null;
+  approvalBasis?: "human" | "ai-assisted" | null;
   projectId: string;
   model: string;
   sourceUpdatedAt: string;
@@ -230,7 +235,7 @@ export interface Screenplay {
   continuityNotes: string[];
 }
 
-export type StoryboardTargetModel = "seedance-2.0" | "sora-2" | "kling-3.0" | "veo-3.1";
+export type StoryboardTargetModel = string;
 export type StoryboardAspectRatio = "16:9" | "9:16";
 
 export interface StoryboardSegment {
@@ -340,6 +345,7 @@ export interface AssetIdentityMaster {
 }
 
 export interface AssetItem {
+  confirmationSource?: "manual" | "automation";
   id: string;
   kind: AssetKind;
   name: string;
@@ -355,6 +361,7 @@ export interface AssetItem {
   primaryReferenceImageId: string | null;
   identityMasters: AssetIdentityMaster[];
   identityMasterId: string | null;
+  plannedStates?: { id: string; label: string; description: string }[];
 }
 
 export interface AssetLibrary {
@@ -388,6 +395,7 @@ export interface AssetBatchPlan {
 }
 
 export interface VideoPlanAssetReference {
+  requiresStateSelection?: boolean;
   assetId: string;
   kind: AssetKind;
   name: string;
@@ -423,6 +431,19 @@ export interface VideoProductionPlanItem {
 }
 
 export interface VideoProductionPlan {
+  batchItemIds: string[];
+  batchIssue: string;
+  batchSubmitted: boolean;
+  continuation: {
+    sourceBatchId: string;
+    sourceFingerprint: string;
+    episodeNumber: number;
+    reusedCount: number;
+    remainingCount: number;
+    remainingSeconds: number;
+    totalSeconds: number;
+    remainingItemIds: string[];
+  } | null;
   projectId: string;
   items: VideoProductionPlanItem[];
   selectedItemIds: string[];
@@ -447,6 +468,7 @@ export interface AssetTunnelStatus {
 export type ProjectTaskStatus = "queued" | "running" | "completed" | "failed" | "interrupted";
 
 export interface ProjectTask {
+  holdReason?: string;
   id: string;
   projectId: string;
   type: "asset-image" | "video";
@@ -463,4 +485,149 @@ export interface ProjectTask {
   attemptCount: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface StoryDigest {
+  summary: string;
+  characters: string[];
+  relationships: string[];
+  timeline: string[];
+  openThreads: string[];
+  worldRules: string[];
+}
+export interface SeriesOutline {
+  episodeNumber: number;
+  title: string;
+  objective: string;
+  conflict: string;
+  turn: string;
+  hook: string;
+}
+export interface EpisodeContinuity {
+  timeAndPlace: string;
+  characterStates: string[];
+  relationships: string[];
+  knownInformation: string[];
+  props: string[];
+  unresolvedThreads: string[];
+}
+export interface LongformSettings {
+  generationMode?: "detailed" | "direct";
+  workflow?: "whole-book" | "chapter-batches";
+  chaptersPerBatch?: number;
+  episodeCount: number;
+  targetSeconds: 60 | 90 | 120 | 180;
+  adaptationMode: ScreenplayMode;
+  inputBudget: number;
+}
+export interface EvidenceCharacter {
+  name: string; aliases: string[]; description: string; evidence: string[];
+}
+export interface EvidenceAsset {
+  kind: AssetKind; name: string; state: string; evidence: string[];
+}
+export interface EvidenceReview {
+  reviewId: string; reviewVersion: number; charactersOnly: boolean; assetsOnly?: boolean;
+  chunk: { index: number; title: string }; source: string;
+  data: { characters: EvidenceCharacter[]; assets?: EvidenceAsset[] };
+  issues: { category: "characters" | "assets"; index: number; name: string; label: string; field: string; message: string }[];
+}
+export interface LongformRun {
+  replyRecovery?: { replyId: string; status: string; errorCode: string; finishReason: string | null;
+    characters: number; canReparse: boolean; savedAt: string };
+  sourceScopeIssue?: string | null;
+  repairedFromRunId?: string | null;
+  batchGeneration?: boolean; batchReviewPending?: boolean;
+  bibleProgress?: { completed: number; total: number } | null;
+  pendingReview?: EvidenceReview | null;
+  pendingReviewCount?: number;
+  chapterStart?: number; chapterEnd?: number; totalSourceChapters?: number; episodeOffset?: number;
+  characterBatches?: number; characterNames?: number; characterFindings?: number;
+  runId: string;
+  projectId: string;
+  revision: number;
+  sourceUpdatedAt: string;
+  settings: LongformSettings;
+  stale: boolean;
+  phase: "analysis" | "bible" | "outline" | "outline_review" | "episodes" | "batch_review" | "complete";
+  analyzedBatches: number;
+  batches: { index: number; title: string; start: number; end: number; part: number; summary: string | null }[];
+  chapters: { index: number; title: string; start: number; end: number }[];
+  ranges: { episodeNumber: number; start: number; end: number; sourceRange: string; sourceRefs: string[] }[];
+  bible: StoryDigest | null;
+  outline: SeriesOutline[];
+  outlineApproved: boolean;
+  episodes: { episode: ScreenplayEpisode; continuity: EpisodeContinuity; approved: boolean }[];
+  historyCount: number;
+  publishedAt?: string;
+  updatedAt: string;
+}
+
+export interface CharacterCatalogPage {
+  runId: string; total: number; page: number; pageSize: number;
+  characterBatches: number; characterNames: number; characterFindings: number; totalBatches: number;
+  items: { name: string; findingCount: number; chapterCount: number; aliases: string[]; description: string; firstChapter: string; evidence: string[] }[];
+}
+export interface CharacterCatalogDetail {
+  runId: string; name: string; total: number; page: number; pageSize: number;
+  items: { batch: number; chapter: string; aliases: string[]; description: string; evidence: string[] }[];
+}
+export interface BatchAssetList {
+  runId: string;
+  items: { id: string; kind: AssetKind; name: string; state: string; sources: { batch: number; chapter: string; evidence: string[] }[];
+    decision: { action: string; assetId: string; imageId: string; state: string; stateLabel?: string } | null }[];
+  assets: { id: string; kind: AssetKind; name: string; status: AssetStatus; images: { id: string; label: string; url: string }[] }[];
+}
+
+export interface AssetAutomation {
+  id?: string; projectId: string; status: "preparing" | "generating" | "completed" | "failed" | "interrupted" | "paused";
+  total: number; prepared: number; completed: number; existingKept: number; failed: number; running: number; queued: number;
+  error: string; pauseRequested?: boolean; updatedAt?: string; batchId?: string;
+  progressMessage?: string; activeAssetNames?: string[]; requestStartedAt?: string | null;
+  pendingPreparation?: number; preparationProblems?: { name: string; reason: string }[];
+}
+
+
+export interface H3PromptTemplate {
+  id: string;
+  name: string;
+  sourceFilename: string;
+  source: string;
+  visualStandard: "live-action";
+  enabled: boolean;
+  sha256: string;
+  content: string;
+}
+
+export interface LocalExportBatch {
+  batchId: string;
+  createdAt: string;
+  clipCount: number;
+  completedCount: number;
+  reusedClipCount: number;
+  newClipCount: number;
+  ready: boolean;
+  autoExportRequested: boolean;
+  autoExportPending: boolean;
+  autoExportError: string;
+  reasons: string[];
+  clips: { id: string; planItemId: string; title: string }[];
+}
+
+export interface LocalVideoExport {
+  id: string;
+  projectId: string;
+  batchId: string;
+  status: "queued" | "running" | "completed" | "failed" | "interrupted";
+  createdAt: string;
+  updatedAt: string;
+  stage: string;
+  completedClips: number;
+  clipCount: number;
+  completedSteps: number;
+  stepCount: number;
+  error: string;
+  retryOf: string | null;
+  result: { durationSeconds: number; width: number; height: number; fps: number } | null;
+  downloadUrl: string | null;
 }

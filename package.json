@@ -6,9 +6,10 @@
   "scripts": {
     "dev": "vite",
     "dev:web": "vite",
-    "build": "tsc -b && vite build",
+    "build": "node scripts/export-asset-templates.cjs && tsc -b && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc -b --pretty false"
+    "typecheck": "tsc -b --pretty false",
+    "test:source-text": "node scripts/test-source-text.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

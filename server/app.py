@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -33,6 +34,7 @@ from pydantic import (
     model_validator,
 )
 
+from server.local_export import initialize_local_exports,interrupt_local_exports,register_local_exports,request_auto_export
 from server.asset_card_generation import build_asset_card_messages
 from server.asset_tunnel import TemporaryAssetTunnel
 from server.credential_store import CredentialStore, SystemCredentialStore
@@ -40,19 +42,34 @@ from server.script_planning import build_script_messages, extract_json_object
 from server.screenplay_generation import (
     build_screenplay_episode_messages,
     build_screenplay_refinement_messages,
+    canonical_source_reference,
 )
+from server.batch_assets import apply_batch_reference_choices
+from server.video_submission import initialize_video_submissions, current_batch_scope, submission_fingerprint, find_video_submission
+from server.video_continuation import initialize_video_continuations,latest_continuation,source_context,reused_jobs
+from server.chapters import CHAPTER_HEADING, chapter_index, recognized_chapter_count, require_narrative
+from server.asset_automation import (initialize_asset_automation, interrupt_asset_automation, register_asset_automation_routes, assert_asset_automation_idle)
+from server.asset_recast import initialize_asset_recast, register_asset_recast
+from server.h3_prompting import build_h3_reference_messages
+from server.h3_user_template import USER_LIVE_ACTION_TEMPLATE, user_h3_template_info
+from server.h3_references import (reference_capacity, complete_reference_selection, reference_audit, references_from_items, expand_reference_workflow, reference_asset_contracts, authoritative_subject_definitions, bind_prompt_subjects)
+from server.h3_execution import exact_dialogue, validate_speech_execution
+from server.h3_reply import normalize_h3_prompt, validate_h3_sections, validate_h3_times, normalize_source_dialogue
+from server.model_reply import retain_chat_response
+from server.text_parameters import provider_error_summary, inspect_text_availability
+from server.longform import (initialize_longform, register_longform_routes, retain_source, published_episode_range, approve_published_batch, published_scope_issue)
+from server.quick_storyboard import compile_quick_groups, group_source_literals
+from server.storyboard_revisions import initialize_storyboard_revisions,register_storyboard_revisions
+from server.semantic_storyboard import semantic_blueprints,visible_scene_characters,visible_body_findings,VERSION as SEMANTIC_VERSION
 from server.story_analysis import analyze_story
 from server.storyboard_generation import build_storyboard_messages
 from server.sync_service import CrossDeviceSync, SyncConflictError, SyncNotReadyError
 
 ProjectStage = Literal["text", "script", "storyboard", "assets", "video"]
 ProjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+ModelIdentifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 SourceTitle = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
-SourceContent = Annotated[str, StringConstraints(min_length=1, max_length=5_000_000)]
-CHAPTER_HEADING = re.compile(
-    r"^(?:第[0-9０-９一二三四五六七八九十百千万]{1,16}[章节回卷部]|楔子|序章|番外)\s*$",
-    re.MULTILINE,
-)
+SourceContent = Annotated[str, StringConstraints(min_length=1, max_length=20_000_000)]
 VIDEO_REQUEST_SECONDS = 30
 H3_REQUEST_SECONDS = 15
 COMFYUI_PLACEHOLDER = re.compile(r"\{\{([a-z0-9_]+)\}\}")
@@ -97,6 +114,23 @@ class AnalysisCandidate(BaseModel):
     name: str
     mentions: int
     chapters: list[int]
+    evidence: str = ""
+
+
+class AnalysisRequest(BaseModel):
+    startChapter: int = Field(default=1, ge=1)
+    chapterCount: int = Field(default=10, ge=1, le=30)
+
+
+class AnalysisCoverage(BaseModel):
+    processedCharacters: int
+    totalCharacters: int
+    processedChapters: int
+    totalChapters: int
+    chapterStart: int
+    chapterEnd: int
+    semanticAnalysis: Literal[False] = False
+    candidateLimit: None = None
 
 
 class PlotNode(BaseModel):
@@ -115,6 +149,7 @@ class StoryAnalysisOut(BaseModel):
     characters: list[AnalysisCandidate]
     scenes: list[AnalysisCandidate]
     plotNodes: list[PlotNode]
+    coverage: AnalysisCoverage | None = None
 
 
 class TextModelSettingsUpdate(BaseModel):
@@ -152,7 +187,7 @@ class ImageModelSettingsUpdate(TextModelSettingsUpdate):
 
 
 class ImageModelSettingsOut(BaseModel):
-    provider: Literal["buming-openai-compatible"]
+    provider: Literal["openai-compatible"]
     baseUrl: str
     model: str
     hasCredential: bool
@@ -166,7 +201,7 @@ class VideoModelSettingsUpdate(TextModelSettingsUpdate):
 
 
 class VideoModelSettingsOut(BaseModel):
-    provider: Literal["shuikule-openai-compatible"]
+    provider: Literal["openai-compatible"]
     baseUrl: str
     model: str
     hasCredential: bool
@@ -213,7 +248,7 @@ class ComfyUIVideoSettingsUpdate(BaseModel):
     workflowName: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)
     ]
-    workflowJson: Annotated[str, StringConstraints(min_length=2, max_length=5_000_000)]
+    workflowJson: Annotated[str, StringConstraints(min_length=2, max_length=20_000_000)]
     allowInsecureTls: bool = False
 
     @field_validator("baseUrl")
@@ -383,9 +418,16 @@ class ScreenplayPayload(BaseModel):
     episodeCount: int
     episodes: list[ScreenplayEpisode]
     continuityNotes: list[str]
+    approvalBasis: Literal["human", "ai-assisted"] | None = None
+
+
+class ScreenplayApprovalRequest(BaseModel):
+    acceptCurrentDraft: bool = False
+    expectedUpdatedAt: str | None = None
 
 
 class ScreenplayOut(ScreenplayPayload):
+    sourceScopeIssue: str | None = None
     projectId: str
     model: str
     sourceUpdatedAt: str
@@ -396,7 +438,14 @@ class ScreenplayOut(ScreenplayPayload):
 
 
 class StoryboardGenerateRequest(BaseModel):
-    targetModel: Literal["seedance-2.0", "sora-2", "kling-3.0", "veo-3.1"] = "seedance-2.0"
+    segmentationVersion: Literal["legacy-fixed-v1", "semantic-v2"] = "semantic-v2"
+    targetModel: ModelIdentifier
+    aspectRatio: Literal["16:9", "9:16"] = "16:9"
+
+
+class QuickStoryboardRequest(BaseModel):
+    screenplayUpdatedAt: str
+    targetModel: str = Field(default='', max_length=160)
     aspectRatio: Literal["16:9", "9:16"] = "16:9"
 
 
@@ -438,6 +487,7 @@ class StoryboardGroup(BaseModel):
 
 
 class StoryboardPayload(BaseModel):
+    segmentationVersion: Literal["legacy-fixed-v1", "semantic-v2"] = "legacy-fixed-v1"
     episodeNumber: int
     episodeTitle: str
     styleBible: str
@@ -483,6 +533,7 @@ class AssetItem(BaseModel):
     kind: Literal["character", "scene", "prop"]
     name: str
     status: Literal["draft", "confirmed"] = "draft"
+    confirmationSource: Literal["manual", "automation"] = "manual"
     appearances: list[str] = Field(default_factory=list)
     sourceRefs: list[str] = Field(default_factory=list)
     description: str = ""
@@ -494,6 +545,7 @@ class AssetItem(BaseModel):
     primaryReferenceImageId: str | None = None
     identityMasters: list[AssetIdentityMaster] = Field(default_factory=list)
     identityMasterId: str | None = None
+    plannedStates: list[dict[str, str]] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_primary_reference_image(self) -> "AssetItem":
@@ -576,7 +628,7 @@ class AssetCardEnrichmentOut(BaseModel):
     items: list[AssetItem]
 
 
-ASSET_PROMPT_TEMPLATE_VERSION = "2026-11-04.8"
+ASSET_PROMPT_TEMPLATE_VERSION = "asset-single-scene-prop-20261202"
 
 
 def asset_standard_signature(settings: AssetStandardSettings) -> str:
@@ -587,20 +639,26 @@ def asset_standard_signature(settings: AssetStandardSettings) -> str:
 
 
 def is_collective_character(kind: str, name: str) -> bool:
-    return kind == "character" and bool(
-        re.search(r"(?:们|众人|卫众|护卫们|婆子侍女)$", name.strip())
-    )
+    if kind != "character":
+        return False
+    value = name.strip()
+    if re.search(r"(?:们|众人|卫众|护卫们|婆子侍女)$", value) or re.match(r"(?:一众|一群|众多|众位|若干|多名|成群)", value):
+        return True
+    count = re.match(r"^([0-9０-９一二三四五六七八九十百千万两数几]+)(?:名|位|个|人)", value)
+    if not count:
+        return False
+    number = count.group(1)
+    return int(number) > 1 if number.isdecimal() else number != "一"
 
 
 def asset_aspect_ratio(
-    standard: str, kind: Literal["character", "scene", "prop"], name: str = ""
+    standard: str, kind: Literal["character", "scene", "prop"], name: str = "", details: str = ""
 ) -> str:
     if is_collective_character(kind, name):
         return "16:9"
-    if standard == "western-dark-medieval":
-        return "16:9"
-    if standard in {"victorian-gothic", "guofeng-3d"}:
-        return "9:16" if kind == "character" else "16:9"
+    if kind == "prop":
+        from server.asset_framing import prop_aspect_ratio
+        return prop_aspect_ratio(name, details)
     return "16:9" if kind == "scene" else "9:16"
 
 
@@ -661,6 +719,7 @@ class VideoPlanAssetImageOption(BaseModel):
 
 
 class VideoPlanAssetReference(BaseModel):
+    requiresStateSelection: bool = False
     assetId: str
     kind: Literal["character", "scene", "prop"]
     name: str
@@ -680,7 +739,9 @@ class VideoProductionPlanItem(BaseModel):
     sceneIndex: int
     durationSeconds: int
     aspectRatio: Literal["16:9", "9:16"]
-    targetModel: Literal["seedance-2.0", "sora-2", "kling-3.0", "veo-3.1"]
+    # Local storyboards can precede provider configuration. Empty values must
+    # yield a blocked preview, never a 500 or a billable production job.
+    targetModel: Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
     purpose: str
     prompt: str
     assetReferences: list[VideoPlanAssetReference]
@@ -689,7 +750,7 @@ class VideoProductionPlanItem(BaseModel):
 
 
 class VideoPlanConfirm(BaseModel):
-    itemIds: list[str] = Field(min_length=1, max_length=100)
+    itemIds: list[str] = Field(min_length=1, max_length=5000)
     referenceImageIds: dict[str, dict[str, str]] = Field(default_factory=dict)
 
     @field_validator("itemIds")
@@ -700,12 +761,35 @@ class VideoPlanConfirm(BaseModel):
         return values
 
 
+class VideoContinuationRequest(BaseModel):
+    sourceBatchId: str
+    sourceFingerprint: str
+    acceptSourceClips: Literal[True]
+
+
+class VideoQueueRequest(BaseModel):
+    autoPrepare: Literal[True]
+    replaceRejectedBatch: str | None = None
+    testClipCount: Literal[0, 1, 2] = 0
+    autoExport: bool = False
+    continuation: VideoContinuationRequest | None = None
+    storyboardUpdatedAt: str
+    assetLibraryUpdatedAt: str
+    # Omitted: the entire current batch. Explicit list is advanced selection.
+    itemIds: list[str] | None = Field(default=None, min_length=1, max_length=5000)
+    referenceImageIds: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+
 class VideoPlanSelectionPayload(BaseModel):
     selectedItemIds: list[str]
     referenceImageIds: dict[str, dict[str, str]] = Field(default_factory=dict)
 
 
 class VideoProductionPlanOut(BaseModel):
+    batchItemIds: list[str] = Field(default_factory=list)
+    batchIssue: str = ""
+    batchSubmitted: bool = False
+    continuation: dict | None = None
     projectId: str
     items: list[VideoProductionPlanItem]
     selectedItemIds: list[str]
@@ -741,6 +825,7 @@ class ProjectTaskOut(BaseModel):
     cost: float | None = None
     batchId: str = ""
     error: str = ""
+    holdReason: str = ""
     attemptCount: int = 1
     createdAt: str
     updatedAt: str
@@ -888,22 +973,23 @@ def h3_exact_dialogue_contract(prompt: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def h3_dialogue_contract_entries(contract: str) -> list[tuple[str,str]]:
+    entries=[]
+    for line in contract.splitlines():
+        match=re.match(r'^\s*([^：:\n]{1,80})[：:]\s*(.*?)\s*$',line)
+        if match and match[2].strip():
+            entries.append((match[1].strip(),match[2].strip().strip('“”"')))
+        elif line.strip() and entries:
+            speaker,text=entries[-1];entries[-1]=(speaker,text+'\n'+line.strip().strip('“”"'))
+    return entries
+
+
 def h3_dialogue_contract_lines(contract: str) -> list[str]:
-    return [
-        dialogue.strip()
-        for dialogue in re.findall(r"[：:]\s*[“\"]([^”\"\n]+)[”\"]", contract)
-        if dialogue.strip()
-    ]
+    return [text for _,text in h3_dialogue_contract_entries(contract)]
 
 
 def h3_dialogue_contract_valid(content: str, required_lines: list[str]) -> bool:
-    spoken = "".join(re.findall(r"<d>(.*?)</d>", content, flags=re.DOTALL))
-
-    def normalize(value: str) -> str:
-        return re.sub(r"[\s“”\"']+", "", value)
-
-    normalized_spoken = normalize(spoken)
-    return all(normalize(line) in normalized_spoken for line in required_lines)
+    return exact_dialogue(content, required_lines)
 
 
 def h3_shot_density_valid(content: str, seconds: int) -> bool:
@@ -973,6 +1059,12 @@ def initialize_database(database_path: Path) -> None:
             )
             """
         )
+        initialize_longform(connection)
+        initialize_asset_automation(connection)
+        initialize_video_submissions(connection)
+        initialize_video_continuations(connection)
+        initialize_storyboard_revisions(connection)
+        initialize_local_exports(connection)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS model_settings (
@@ -1125,6 +1217,7 @@ def initialize_database(database_path: Path) -> None:
             )
             """
         )
+        initialize_asset_recast(connection)
         screenplay_columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(project_screenplays)").fetchall()
@@ -1180,7 +1273,7 @@ def row_to_source(row: sqlite3.Row) -> SourceOut:
         title=row["title"],
         content=row["content"],
         charCount=row["char_count"],
-        chapterCount=row["chapter_count"],
+        chapterCount=recognized_chapter_count(row["content"]),
         updatedAt=row["updated_at"],
     )
 
@@ -1261,7 +1354,7 @@ def row_to_asset_batch_plan(
 
 
 def build_video_plan_items(
-    storyboard_rows: list[sqlite3.Row], asset_row: sqlite3.Row
+    storyboard_rows: list[sqlite3.Row], asset_row: sqlite3.Row, default_target_model: str = ""
 ) -> tuple[list[VideoProductionPlanItem], str, str]:
     library = AssetLibraryPayload.model_validate(json.loads(asset_row["payload"]))
     storyboard_updated_at = max(row["updated_at"] for row in storyboard_rows)
@@ -1272,6 +1365,7 @@ def build_video_plan_items(
     items: list[VideoProductionPlanItem] = []
     for row in storyboard_rows:
         storyboard = row_to_storyboard(row)
+        target_model = storyboard.targetModel.strip() or default_target_model.strip()
         for group in storyboard.groups:
             search_text = "\n".join(
                 [
@@ -1282,13 +1376,32 @@ def build_video_plan_items(
                     group.keyDialogue,
                 ]
             )
+            # A quoted name in dialogue/action is not an on-screen asset.
+            # Longest-name matching keeps state names distinct from a shorter
+            # base name, rather than binding both versions of one character.
+            visible_characters = mentioned_storyboard_characters(
+                "\n".join(group.subjects),
+                [asset.name for asset in library.items if asset.kind == "character"])
             appearance = (
                 f"第 {storyboard.episodeNumber} 集 · 第 {group.sceneIndex} 场"
             )
             references: list[VideoPlanAssetReference] = []
             blocking_reasons: list[str] = []
+            for finding in visible_body_findings({'beats':[dict(kind='action',text=segment.action) for segment in group.segments]}):
+                body=finding['name']
+                if body not in {asset.name for asset in library.items if asset.kind=='character'}:
+                    blocking_reasons.append(f'可见人物“{body}”缺少独立角色资产，不能由模型自行补人')
+                elif body not in visible_characters:
+                    blocking_reasons.append(f'分镜出镜名单未绑定“{body}”，请核对本地分镜预览')
+
+            for subject in group.subjects:
+                if subject.strip() not in ('无','场景环境','无人物') and not mentioned_storyboard_characters(subject,[asset.name for asset in library.items]):
+                    blocking_reasons.append(f'出镜主体“{subject}”未建立对应资产，请先核对主体清单')
+            if not target_model:
+                blocking_reasons.append("尚未设置视频模型或工作流，请在API设置中配置当前视频通道；无需重做分镜")
             for asset in library.items:
-                direct = bool(asset.name.strip() and asset.name in search_text)
+                direct = (asset.name in visible_characters if asset.kind == "character" else
+                          bool(asset.name.strip() and asset.name in search_text))
                 contextual = (
                     asset.kind == "scene" and appearance in asset.appearances
                 )
@@ -1371,7 +1484,7 @@ def build_video_plan_items(
                     sceneIndex=group.sceneIndex,
                     durationSeconds=group.durationSeconds,
                     aspectRatio=storyboard.aspectRatio,
-                    targetModel=storyboard.targetModel,
+                    targetModel=target_model,
                     purpose=group.purpose,
                     prompt=compile_storyboard_group_prompt(group),
                     assetReferences=references,
@@ -1397,6 +1510,7 @@ def apply_video_reference_image_ids(
                 None,
             )
             if option is not None:
+                reference.requiresStateSelection = False
                 reference.imageId = option.id
                 reference.imageUrl = option.url
                 reference.identityMasterId = option.identityMasterId
@@ -1492,8 +1606,7 @@ def compile_storyboard_group_prompt(group: StoryboardGroup) -> str:
         )
     subjects = "、".join(group.subjects)
     beat_text = "\n\n".join(beats)
-    return "\n\n".join(
-        [
+    entries = [
             f"【首帧锁定】{group.firstFrameLock}",
             f"【场景与空间】{group.sceneDescription}；{group.spatialRelations}",
             f"【人物与物品视觉锚点】{subjects}",
@@ -1503,10 +1616,15 @@ def compile_storyboard_group_prompt(group: StoryboardGroup) -> str:
             f"【摄影语言】{group.cameraLanguage}",
             f"【关键对白】{group.keyDialogue or '无'}",
             f"【画面标准】{group.qualityBase}；{group.visualStyle}；{group.generationParams}",
-            f"【模型执行主提示词】{group.videoPrompt}",
             f"【禁止项】{group.negativePrompt}",
         ]
-    )
+    base="\n\n".join(entries)
+    def canonical(value):
+        value=re.sub(r'【模型执行主提示词】\s*(?=【禁止项】|$)','',value)
+        return re.sub(r'\s+','',value)
+    if group.videoPrompt.strip() and canonical(group.videoPrompt)!=canonical(base):
+        entries.insert(-1,f"【模型执行主提示词】{group.videoPrompt}")
+    return "\n\n".join(entries)
 
 
 def pack_video_plan_items(
@@ -1534,17 +1652,20 @@ def pack_video_plan_items(
     return batches
 
 
-def h3_batch_sequence_error(items: list[VideoProductionPlanItem]) -> str:
+def h3_batch_sequence_error(items: list[VideoProductionPlanItem], all_items: list[VideoProductionPlanItem] | None = None) -> str:
     ordered = sorted(items, key=lambda item: (item.episodeNumber, item.groupIndex))
     if len(ordered) < 2:
         return ""
-    if any(item.episodeNumber != ordered[0].episodeNumber for item in ordered[1:]):
-        return "H3 连续批量生产暂时只支持同一集镜头组"
+    if all_items is not None:
+        positions = {item.id:index for index,item in enumerate(sorted(all_items, key=lambda item:(item.episodeNumber,item.groupIndex)))}
+        if any(positions[current.id] != positions[previous.id] + 1 for previous,current in zip(ordered,ordered[1:])):
+            return "H3 连续批量生产必须选择连续镜头组，不能跳过上一集的末尾镜头"
     if any(
-        current.groupIndex != previous.groupIndex + 1
+        not ((current.episodeNumber == previous.episodeNumber and current.groupIndex == previous.groupIndex + 1)
+             or (current.episodeNumber == previous.episodeNumber + 1 and current.groupIndex == 1))
         for previous, current in zip(ordered, ordered[1:])
     ):
-        return "H3 连续批量生产必须选择连续镜头组，例如第 7–9 组"
+        return "H3 连续批量生产必须选择连续镜头组；跨集时从下一集第 1 组开始"
     return ""
 
 
@@ -1570,11 +1691,11 @@ def h3_plan_items_share_scene(
 def build_video_batch_prompt(
     items: list[VideoProductionPlanItem],
     request_seconds: int = VIDEO_REQUEST_SECONDS,
-    model_name: str = "BD Seedance2.5",
+    model_name: str = "",
 ) -> str:
     cursor = 0
     sections = [
-        f"【任务参数】{model_name}，{request_seconds}秒，写实电影质感。",
+        f"【任务参数】{model_name.strip() or '当前视频模型'}，{request_seconds}秒，写实电影质感。",
         "【全局连续性硬锁】严格按以下时间轴执行；各段人物身份、五官、年龄、体态、服装、发型、伤势、道具、场景结构、主光方向、站位与运动方向连续，不得重复前段剧情，不得越轴。动作遵守重力、惯性、接触与受力反馈。",
     ]
     for item in items:
@@ -1595,63 +1716,8 @@ def build_video_batch_prompt(
     return "\n\n".join(sections)
 
 
-def fit_h3_references(
-    references: list[dict[str, object]],
-    required_count: int,
-    priority_text: str = "",
-) -> list[dict[str, object]]:
-    if required_count <= 0:
-        return []
-    continuity = [
-        reference for reference in references if reference.get("role") == "continuity"
-    ]
-    states = [reference for reference in references if reference.get("role") == "state"]
-    state_order = {
-        str(reference.get("logicalId")): index
-        for index, reference in enumerate(states)
-    }
-    states.sort(
-        key=lambda reference: (
-            (
-                priority_text.find(str(reference.get("name") or ""))
-                if str(reference.get("name") or "") in priority_text
-                else len(priority_text) + state_order[str(reference.get("logicalId"))]
-            ),
-            state_order[str(reference.get("logicalId"))],
-        )
-    )
-    identities = [
-        reference for reference in references if reference.get("role") == "identity"
-    ]
-    if not continuity:
-        scene_states = [
-            reference
-            for reference in states
-            if reference.get("assetKind") == "scene"
-        ]
-        if scene_states:
-            non_scene_states = [
-                reference
-                for reference in states
-                if reference.get("assetKind") != "scene"
-            ]
-            states = [
-                *non_scene_states[: max(required_count - 1, 0)],
-                scene_states[0],
-                *non_scene_states[max(required_count - 1, 0) :],
-                *scene_states[1:],
-            ]
-    selected = [
-        dict(reference)
-        for reference in [*continuity, *states, *identities][:required_count]
-    ]
-    if not selected:
-        return []
-    while len(selected) < required_count:
-        repeated = dict(selected[-1])
-        repeated["logicalId"] = f"{repeated['logicalId']}:repeat-{len(selected) + 1}"
-        selected.append(repeated)
-    return selected
+def fit_h3_references(references: list[dict[str,object]], required_count: int, priority_text: str = "") -> list[dict[str,object]]:
+    return complete_reference_selection(references,required_count,priority_text)
 
 
 def extract_video_terminal_frame(video_path: Path, output_path: Path) -> None:
@@ -1670,6 +1736,8 @@ def extract_video_terminal_frame(video_path: Path, output_path: Path) -> None:
                 str(video_path),
                 "-map",
                 "0:v:0",
+                "-vf",
+                "reverse",
                 "-frames:v",
                 "1",
                 "-y",
@@ -1736,7 +1804,7 @@ def build_asset_library(
     for episode in screenplay.episodes:
         for scene in episode.scenes:
             appearance = f"第 {episode.episodeNumber} 集 · 第 {scene.index} 场"
-            for name in scene.characters:
+            for name in visible_scene_characters(scene.model_dump()):
                 data = character_data.setdefault(name, {"appearances": [], "sourceRefs": []})
                 data["appearances"].append(appearance)
                 data["sourceRefs"].extend(scene.sourceRefs)
@@ -1789,8 +1857,8 @@ def build_asset_library(
             items.append(
                 previous_item.model_copy(
                     update={
-                        "appearances": unique_strings(appearances),
-                        "sourceRefs": unique_strings(source_refs),
+                        "appearances": unique_strings([*previous_item.appearances, *appearances]),
+                        "sourceRefs": unique_strings([*previous_item.sourceRefs, *source_refs]),
                     }
                 )
             )
@@ -1852,13 +1920,17 @@ def build_asset_library(
             f"保持{name}的形制、材质、尺寸比例、磨损与持有关系一致。",
             f"{name}道具设定图",
         )
+    if previous:
+        retained_ids = {item.id for item in items}
+        items.extend(item for item in previous.items if item.id not in retained_ids)
     return AssetLibraryPayload(
         standard=previous.standard if previous else AssetStandardSettings(),
         items=items,
     )
 
 
-def storyboard_group_blueprints(episode: ScreenplayEpisode) -> list[dict]:
+def storyboard_group_blueprints(episode: ScreenplayEpisode, semantic: bool = False) -> list[dict]:
+    if semantic:return semantic_blueprints(episode.model_dump())
     blueprints: list[dict] = []
     episode_cursor = 0
     for scene in episode.scenes:
@@ -1901,17 +1973,20 @@ def storyboard_group_blueprints(episode: ScreenplayEpisode) -> list[dict]:
     return blueprints
 
 
-def unexpected_storyboard_characters(
-    text: str, known_characters: list[str], allowed_characters: list[str]
-) -> list[str]:
+def mentioned_storyboard_characters(text: str, known_characters: list[str]) -> set[str]:
     if not known_characters:
-        return []
+        return set()
     character_pattern = "|".join(
         re.escape(name)
         for name in sorted(known_characters, key=len, reverse=True)
     )
-    mentioned = set(re.findall(character_pattern, text))
-    return sorted(mentioned - set(allowed_characters))
+    return set(re.findall(character_pattern, text))
+
+
+def unexpected_storyboard_characters(
+    text: str, known_characters: list[str], allowed_characters: list[str]
+) -> list[str]:
+    return sorted(mentioned_storyboard_characters(text, known_characters) - set(allowed_characters))
 
 
 def validate_storyboard_structure(
@@ -1975,6 +2050,7 @@ def validate_storyboard_structure(
                 *group.subjects,
                 group.spatialRelations,
                 group.actionTimeline,
+                group.cameraLanguage,
                 group.emotionalTurn,
                 group.keyDialogue,
                 group.videoPrompt,
@@ -1983,6 +2059,7 @@ def validate_storyboard_structure(
                     for segment in group.segments
                     for value in (
                         segment.action,
+                        segment.camera,
                         segment.expression,
                         segment.environment,
                         segment.sound,
@@ -1990,9 +2067,23 @@ def validate_storyboard_structure(
                 ),
             ]
         )
+        if 'sourceUnits' in blueprint:
+            for finding in visible_body_findings({'beats':blueprint['sourceBeats']}):
+                if finding['name'] not in mentioned_storyboard_characters('、'.join(group.subjects),[finding['name']]):
+                    raise ValueError(f"第 {group.index} 组漏掉已在动作中出现的无台词人物：{finding['name']}")
         unexpected_characters = unexpected_storyboard_characters(
-            group_text, known_characters, blueprint["characters"]
+            "\n".join(group.subjects), known_characters, blueprint["characters"]
         )
+        # The cast stays strict. Literal actions/dialogue copied from the
+        # adopted screenplay may mention a short name, an absent person, or an
+        # offscreen speaker without declaring a new on-screen character.
+        # Remove only complete authoritative fragments, never all occurrences
+        # of a person's name or an inferred alias/state relationship.
+        reference_text = group_text
+        for literal in group_source_literals(episode.model_dump(), blueprint):
+            reference_text = reference_text.replace(literal, "")
+        unexpected_characters = sorted(set(unexpected_characters) | set(
+            unexpected_storyboard_characters(reference_text, known_characters, blueprint["characters"])))
         if unexpected_characters:
             unexpected_names = "、".join(unexpected_characters)
             raise ValueError(
@@ -2121,19 +2212,16 @@ def preserve_unchanged_fidelity(
 def split_source_into_episode_segments(
     content: str, episode_count: int
 ) -> list[tuple[str, str, list[str]]]:
-    matches = list(CHAPTER_HEADING.finditer(content))
-    if not matches:
+    chapters_index = chapter_index(content)
+    if recognized_chapter_count(content) == 0:
         if episode_count != 1:
             raise ValueError("未识别到章节时只能生成 1 集")
+        require_narrative(content)
         return [("全文", content, [])]
-    if episode_count > len(matches):
+    if episode_count > len(chapters_index):
         raise ValueError("分集数量不能超过已识别章节数")
-
-    chapters: list[tuple[str, str]] = []
-    for index, match in enumerate(matches):
-        start = 0 if index == 0 else match.start()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-        chapters.append((match.group(0).strip(), content[start:end].strip()))
+    require_narrative(content)
+    chapters = [(c['title'], content[c['start']:c['end']].strip()) for c in chapters_index]
 
     base_size, remainder = divmod(len(chapters), episode_count)
     segments: list[tuple[str, str, list[str]]] = []
@@ -2187,6 +2275,9 @@ def create_app(
     asset_tunnel = asset_tunnel_service or TemporaryAssetTunnel(resolved_data_dir)
     sync_service = CrossDeviceSync(resolved_data_dir, database_path)
     batch_guard = threading.Lock()
+    video_submission_lock = threading.Lock()
+    text_availability_cache: dict[tuple, tuple[float, dict]] = {}
+    text_availability_lock = threading.Lock()
     active_asset_batches: set[str] = set()
     active_video_batches: set[str] = set()
     asset_library_write_lock = threading.Lock()
@@ -2196,6 +2287,8 @@ def create_app(
         sync_service.sync_on_startup()
         initialize_database(database_path)
         with connect(database_path) as connection:
+            interrupt_asset_automation(connection)
+            interrupt_local_exports(connection,utc_now)
             connection.execute(
                 """
                 UPDATE asset_generation_jobs
@@ -2217,8 +2310,13 @@ def create_app(
                 (utc_now(),),
             )
         try:
+            # Only opted-in, fully downloaded batches are eligible. This never
+            # resumes provider work; old batches have no automatic intent.
+            recovery = threading.Thread(target=finish_automatic_exports,daemon=True)
+            recovery.start()
             yield
         finally:
+            recovery.join()
             sync_service.flush()
             asset_tunnel.stop()
 
@@ -2295,16 +2393,24 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from error
         return SyncStatusOut.model_validate(sync_service.status())
 
+    def retry_credential_access(name: str) -> None:
+        retry = getattr(credentials, 'retry_failed', None)
+        if callable(retry):
+            retry(name)
+
     def text_model_settings() -> TextModelSettingsOut:
         with connect(database_path) as connection:
             row = connection.execute(
                 "SELECT * FROM model_settings WHERE kind = ?", ("text",)
             ).fetchone()
         try:
-            has_credential = bool(credentials.get("text-model-api-key"))
+            has_credential = bool(
+                row and row["base_url"] and row["model"]
+                and credentials.get("text-model-api-key")
+            )
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         base_url = row["base_url"] if row else ""
         model = row["model"] if row else ""
@@ -2325,16 +2431,62 @@ def create_app(
             api_key = credentials.get("text-model-api-key")
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         if not api_key:
             raise HTTPException(status_code=409, detail="系统凭据库中没有找到 API 密钥")
         return settings, api_key
 
+    def text_channel_availability(refresh: bool = False) -> dict:
+        settings, api_key = text_model_credentials()
+        cache_key = (settings.baseUrl, settings.model, settings.updatedAt)
+        with text_availability_lock:
+            cached = text_availability_cache.get(cache_key)
+            if cached and not refresh and time.monotonic() - cached[0] < 30:
+                return cached[1]
+            result = inspect_text_availability(settings.baseUrl, settings.model, api_key, model_transport)
+            text_availability_cache.clear()
+            text_availability_cache[cache_key] = (time.monotonic(), result)
+        return result
+
+    def require_text_channel_available(refresh: bool = False) -> None:
+        result = text_channel_availability(refresh)
+        if result.get('available') is False:
+            raise HTTPException(409, result['message'] + ' 原队列保留，未提交新的生成请求。')
+
+    @application.get('/api/settings/text-model/availability')
+    def get_text_channel_availability(refresh: bool = False):
+        return text_channel_availability(refresh)
+
+    @application.get('/api/prompt-templates/h3')
+    def get_h3_user_template():
+        return user_h3_template_info()
+
+    def require_video_batch_unheld(connection,project_id,batch_id=None):
+        query='SELECT reason FROM video_batch_holds WHERE project_id=?'
+        args=[project_id]
+        if batch_id is not None:query+=' AND batch_id=?';args.append(batch_id)
+        hold=connection.execute(query,args).fetchone()
+        if hold:raise HTTPException(409,'人物一致性核验中，生产已暂停：'+hold['reason'])
+
+    @application.post('/api/projects/{project_id}/video-plan/quality-hold')
+    def hold_video_quality(project_id: str, payload: dict):
+        batch_id=str(payload.get('batchId',''));reason=str(payload.get('reason','人物一致性待核验'))[:1200]
+        with connect(database_path) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            if not connection.execute('SELECT 1 FROM video_generation_jobs WHERE project_id=? AND batch_id=?',(project_id,batch_id)).fetchone():raise HTTPException(404,'本项目生产批次不存在')
+            connection.execute('INSERT INTO video_batch_holds VALUES(?,?,?,?) ON CONFLICT(batch_id) DO UPDATE SET reason=excluded.reason',(batch_id,project_id,reason,utc_now()))
+            connection.execute("UPDATE video_generation_jobs SET status='interrupted',error=?,updated_at=? WHERE project_id=? AND batch_id=? AND status='queued'",(reason,utc_now(),project_id,batch_id))
+        return {'held':True,'reason':reason}
+
     def generate_h3_reference_prompt(
         items: list[VideoProductionPlanItem],
         references: list[dict[str, object]],
         seconds: int,
+        project_standard: AssetStandardSettings,
+        job_id: str,
+        user_template: str = USER_LIVE_ACTION_TEMPLATE,
+        asset_contracts: dict | None = None,
     ) -> str:
         settings, api_key = text_model_credentials()
         chat_url = (
@@ -2343,10 +2495,8 @@ def create_app(
             else f"{settings.baseUrl}/v1/chat/completions"
         )
         reference_lines = []
-        has_continuity = any(
-            reference.get("role") == "continuity" for reference in references[:4]
-        )
-        for index, reference in enumerate(references[:4], start=1):
+        has_continuity = any(reference.get("role") == "continuity" for reference in references)
+        for index, reference in enumerate(references, start=1):
             if reference.get("role") == "continuity":
                 reference_lines.append(
                     f"<Picture {index}>: {reference['name']} is the exact first-frame "
@@ -2368,10 +2518,15 @@ def create_app(
                     "any unverified facial trait, hairstyle, color, garment, accessory, "
                     "injury, prop detail, or material."
                 )
+                contract=(asset_contracts or {}).get(str(reference.get('assetId','')))
+                if contract:
+                    reference_lines.append('Approved asset facts and continuity constraints (do not invent plot from them): '+json.dumps(contract,ensure_ascii=False))
         source_timeline_parts = []
         required_dialogue_lines: list[str] = []
+        source_dialogue_entries: list[tuple[str,str]] = []
         for item in items:
             dialogue_contract = h3_exact_dialogue_contract(item.prompt)
+            source_dialogue_entries.extend(h3_dialogue_contract_entries(dialogue_contract))
             required_dialogue_lines.extend(
                 h3_dialogue_contract_lines(dialogue_contract)
             )
@@ -2390,206 +2545,52 @@ def create_app(
         source_timeline = "\n\n".join(source_timeline_parts)
         literal_locks = extract_h3_literal_locks([item.prompt for item in items])
         literal_lock_block = "\n".join(literal_locks)
-        system_prompt = f"""
-You are a MiniMax H3 Ref2VA prompt compiler. Return only one production prompt in
-the exact six-section order below, with the section labels written exactly as shown:
-subject_definitions:, summary:, retention_analysis:, detailed_description:,
-overall_soundscape:, non_diegetic_music:.
-
-Write all six sections in English. Preserve Chinese only for spoken dialogue and
-visible text. Put every spoken line inside <d>[Chinese] ...</d>, assign stable (S1),
-(S2) speaker IDs in order of first vocal event, and never translate or paraphrase the
-dialogue. Use <Subject N> for reusable visible content and cite the supplied
-<Picture N> numbers exactly. The summary must begin with the task prefix supplied
-in the user request.
-Use fully_preserved or partially_preserved markers in retention_analysis.
-If an IMMUTABLE IDENTITY AND WARDROBE CONTRACT is supplied, copy its literal Chinese
-lines into subject_definitions without translating, shortening, synonymizing, or
-changing colors, materials, injuries, hair, or accessories. Those lines override
-all conflicting visual prose in the source timeline.
-
-The target is exactly 15 seconds unless another duration is explicitly supplied.
-Shot count and shot duration must be decided from the dramatic unit, dialogue timing,
-physical action chain, and the authoritative director skill below; never use a fixed
-shot quota. [Shot 1] has no timestamp; every later shot begins with [Shot N] At
-MM:SS.mmm. Before [Shot 1], detailed_description must state the visual strategy:
-emotion curve, primary camera motivation, and shot-size strategy. Every shot must
-explicitly contain: 出场, blocking, start state, composition, one motivated camera
-movement with complete start/move/settle timing (or a locked-off camera), the
-action-reaction-consequence chain, visible performance, exact dialogue and sound,
-and end state. The end state of one shot is the start state of the next shot.
-
-The supplied pictures are the sole authority for identity, body, face, hairstyle,
-costume, accessories, injury state, and production design. Define them once in
-subject_definitions and do not redescribe those traits in detailed_description.
-Because the text compiler cannot inspect picture pixels, subject_definitions must
-not infer visual traits from generic period knowledge or conflicting source prose.
-Unless an exact trait is supplied by an IMMUTABLE IDENTITY AND WARDROBE CONTRACT,
-define the subject only by name and state that <Picture N> is the sole visual
-authority. Never guess a hairstyle, color, garment, accessory, injury, material,
-age, body type, weapon design, or architectural detail.
-Only write a visual change when the change physically occurs in that shot. Keep the
-180-degree axis, screen direction, eyelines, actor coordinates, prop ownership,
-light direction, and spatial containers continuous. Use concrete photographable
-actions, never idioms, metaphors, literary commentary, or abstract emotion labels.
-Do not add new characters, locations, events, props, dialogue, subtitles, overlays,
-or screen text. Keep all original Chinese dialogue verbatim and split it only at a
-natural semantic boundary justified by timing; never split by a fixed character
-count. Every line in an EXACT DIALOGUE CONTRACT is authoritative: copy its Chinese
-characters and punctuation verbatim, in the listed order, without synonymizing,
-shortening, expanding, or inventing another line. Use no non-diegetic music unless
-the source explicitly requires it. No
-Markdown fences and no commentary.
-
-When <Picture 1> is an exact first-frame anchor, you cannot inspect its pixels.
-Never claim it shows a particular person, pose, prop, framing, or action unless that
-fact is independently guaranteed by the source. In [Shot 1], state that the video
-opens on the exact pixels of <Picture 1> and immediately continues the visible motion
-in the same shot for 0.8-1.0 seconds. Never use a one-frame flash or cut away before
-0.8 seconds. Do not hold, freeze, reset, repeat an action, restage a pose, change the
-camera axis, or jump the lighting. The picture overrides any conflicting source
-description. Dedicate [Shot 1] only to this 0.8-1.0 second continuity bridge. Begin
-the first new requested action at [Shot 2] after 0.8-1.0 seconds with an explicit
-cut that preserves the axis. Never blend, morph, or teleport from the anchor image
-into the next action inside [Shot 1].
-
-The following Chinese director skill is authoritative for segmentation, blocking,
-performance, composition, camera movement, lighting, transitions, dialogue timing,
-physical continuity, and final self-check. It overrides any legacy fixed shot-count
-or fixed dialogue-length convention, but it does not override the required six-section
-wrapper, <Picture N>/<Subject N> syntax, Chinese <d> dialogue tags, or requested total
-duration:
-
-{H3_DIRECTOR_STORYBOARD_SKILL}
-
-FINAL OUTPUT CONTRACT — THIS IS THE LAST AND HIGHEST-PRIORITY FORMATTING RULE:
-Apply every director rule above internally, but return only the MiniMax H3 production
-prompt. The first six top-level labels must appear once, lowercase, unnumbered, and in
-this exact order with no heading before subject_definitions:
-subject_definitions:
-summary:
-retention_analysis:
-detailed_description:
-overall_soundscape:
-non_diegetic_music:
-Inside detailed_description, write the visual strategy first and then sequential
-[Shot 1], [Shot 2]... blocks. Do not output analysis, checklists, explanations, a
-Chinese screenplay table, Markdown headings, or the SKILL text itself.
-""".strip()
-        summary_prefix = (
-            "[keyframe completion + reference generation]"
-            if has_continuity
-            else "[reference generation]"
-        )
-        continuity_instruction = (
-            "Begin [Shot 1] exactly from <Picture 1> and continue the prior motion "
-            "immediately in the same shot for 0.8-1.0 seconds from the preserved pose "
-            "and direction. Never use a one-frame flash or cut away before 0.8 seconds; "
-            "do not hold, freeze, reset, teleport, repeat an action, restage a pose, "
-            "change the camera axis, or jump the lighting.\n\n"
-            if has_continuity
-            else ""
-        )
-        user_prompt = (
-            f"Compile a {seconds}-second, 16:9, live-action Ming-dynasty dramatic "
-            f"scene for MiniMax H3 Hybrid FL2VA+Ref2VA. Required summary prefix: "
-            f"{summary_prefix}.\n\n"
-            + continuity_instruction
-            + "REFERENCE ORDER\n"
-            + "\n".join(reference_lines)
-            + (
-                "\n\nIMMUTABLE IDENTITY AND WARDROBE CONTRACT\n"
-                + literal_lock_block
-                if literal_lock_block
-                else ""
-            )
-            + "\n\nSOURCE TIMELINE\n"
-            + source_timeline
-        )
-        def request_compiled_prompt(
-            messages: list[dict[str, str]], temperature: float
-        ) -> str:
+        ratios = {item.aspectRatio for item in items}
+        if len(ratios) != 1:
+            raise HTTPException(422, '同一H3任务不能混合不同画幅')
+        messages = build_h3_reference_messages(reference_lines=reference_lines,
+            source_timeline=source_timeline, literal_lock_block=literal_lock_block,
+            has_continuity=has_continuity, seconds=seconds, aspect_ratio=next(iter(ratios)),
+            visual_standard=project_standard.visualStandard, costume_era=project_standard.costumeEra,
+            director_skill=H3_DIRECTOR_STORYBOARD_SKILL, user_template=user_template)
+        messages[-1]['content'] += "\n\nREFERENCE RESPONSIBILITIES: Character references supply identity, wardrobe and body state only; never import their incidental background into the scene. Scene references determine the adopted location, layout and lighting. Prop references supply that object only. Explicitly selected state images control state-specific changes; do not substitute another state. An exact prior terminal frame remains the authoritative first-frame composition anchor when supplied."
+        messages[-1]['content'] += "\n\nOUTPUT LENGTH BUDGET: Complete all six sections within 850 English words plus exact source names and verbatim Chinese dialogue. Keep subject_definitions to compact name/picture assignments; do not repeat asset JSON, the director template, source analysis or long constraint lists. Apply those constraints rather than explaining them. Keep each shot concise with the required action, blocking, camera and sound. Reserve space for overall_soundscape and non_diegetic_music before expanding shot prose. Never shorten or paraphrase dialogue to meet this budget. Keep literal words in their corresponding Shot blocks, not overall_soundscape. For speech crossing a cut, split into source-exact chunks with paired <scenetrans> markers at the connection; no repeated or added words."
+        messages[-1]['content'] += "\n\nMANDATORY SUBJECT MAP — retain these exact names, picture assignments and subject numbers in the entire output:\n" + authoritative_subject_definitions(references)
+        # Assistant output is durable before validation. A retry of the same
+        # request reuses it, including markdown/text-block/JSON wrappers, and
+        # never pays again merely to change heading capitalization.
+        request_body = {"model": settings.model, "messages": messages, "temperature": .2, "max_tokens": 6000}
+        signature = hashlib.sha256(json.dumps(dict(baseUrl=settings.baseUrl,body=request_body),sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+        with connect(database_path) as connection:
+            saved = connection.execute('SELECT payload FROM video_prompt_replies WHERE job_id=? AND request_signature=?',(job_id,signature)).fetchone()
+        if saved:
+            retained = json.loads(saved['payload'])
+        else:
             try:
-                with httpx.Client(
-                    transport=model_transport, timeout=240, follow_redirects=True
-                ) as client:
-                    response = client.post(
-                        chat_url,
-                        headers={
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                        },
-                        json={
-                            "model": settings.model,
-                            "messages": messages,
-                            "temperature": temperature,
-                            "max_tokens": 6000,
-                        },
-                    )
+                with httpx.Client(transport=model_transport, timeout=240, follow_redirects=True) as client:
+                    response = client.post(chat_url, headers={"Authorization": f"Bearer {api_key}", "Content-Type":"application/json"}, json=request_body)
             except httpx.RequestError as error:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"H3 提示词编译请求失败：{type(error).__name__}",
-                ) from error
+                raise HTTPException(502, f"H3 提示词编译请求失败：{type(error).__name__}") from error
             if not response.is_success:
-                raise HTTPException(
-                    status_code=502,
-                    detail=f"H3 提示词编译失败（HTTP {response.status_code}）",
-                )
-            try:
-                compiled = str(
-                    response.json()["choices"][0]["message"]["content"]
-                ).strip()
-            except (KeyError, IndexError, TypeError, ValueError) as error:
-                raise HTTPException(
-                    status_code=502, detail="H3 提示词编译结果无法识别"
-                ) from error
-            if compiled.startswith("```") and compiled.endswith("```"):
-                compiled = re.sub(
-                    r"^```(?:text)?\s*|\s*```$", "", compiled
-                ).strip()
-            return compiled
-
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ]
-        content = request_compiled_prompt(messages, 0.2)
-        required_sections = (
-            "subject_definitions:",
-            "summary:",
-            "retention_analysis:",
-            "detailed_description:",
-            "overall_soundscape:",
-            "non_diegetic_music:",
-        )
-        positions = [content.find(section) for section in required_sections]
-        if any(position < 0 for position in positions) or positions != sorted(positions):
-            content = request_compiled_prompt(
-                [
-                    *messages,
-                    {"role": "assistant", "content": content},
-                    {
-                        "role": "user",
-                        "content": (
-                            "Reformat the same director plan now. Return only the H3 "
-                            "prompt with exactly these six lowercase top-level labels in "
-                            "order: subject_definitions:, summary:, retention_analysis:, "
-                            "detailed_description:, overall_soundscape:, "
-                            "non_diegetic_music:. Keep the director decisions and exact "
-                            "Chinese dialogue; output no explanation or extra heading."
-                        ),
-                    },
-                ],
-                0.0,
-            )
-            positions = [content.find(section) for section in required_sections]
-            if any(position < 0 for position in positions) or positions != sorted(
-                positions
-            ):
-                raise HTTPException(
-                    status_code=502, detail="H3 提示词缺少官方六段结构"
-                )
+                raise HTTPException(502, f"H3 提示词编译失败（HTTP {response.status_code}）：" + (provider_error_summary(response,api_key) or "服务商未返回具体原因"))
+            retained = retain_chat_response(response.text, api_key)
+            with connect(database_path) as connection:
+                connection.execute('INSERT INTO video_prompt_replies VALUES(?,?,?,?) ON CONFLICT(job_id,request_signature) DO UPDATE SET payload=excluded.payload,saved_at=excluded.saved_at', (job_id,signature,json.dumps(retained,ensure_ascii=False),utc_now()))
+        if retained.get('refusal'):
+            raise HTTPException(502, '文本服务商拒绝生成 H3 提示词；回复已保存，未提交视频')
+        if retained.get('finishReason') in ('length','max_tokens'):
+            raise HTTPException(502, 'H3 文本回复触及输出上限，已保存回复；未提交视频，不会重复付费重试同一请求')
+        content = normalize_source_dialogue(normalize_h3_prompt(retained.get('content')), source_dialogue_entries)
+        try:
+            validate_h3_sections(content)
+            validate_h3_times(content, seconds)
+        except ValueError as error:
+            raise HTTPException(502,str(error)) from error
+        # Asset-to-picture bindings are deterministic, not model guesses.
+        try:
+            content = bind_prompt_subjects(content, references)
+        except ValueError as error:
+            raise HTTPException(502, str(error)) from error
         if literal_lock_block:
             content = content.replace(
                 "summary:",
@@ -2609,8 +2610,12 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         if not h3_dialogue_contract_valid(content, required_dialogue_lines):
             raise HTTPException(
                 status_code=502,
-                detail="H3 提示词未逐字保留关键对白，请重试",
+                detail="H3 对白内容有增删、重复或顺序变化；原回复已保留，未提交视频",
             )
+        try:
+            validate_speech_execution(content, source_dialogue_entries, references)
+        except ValueError as error:
+            raise HTTPException(502, str(error)) from error
         content = enforce_h3_axis_continuity(content)
         return apply_h3_continuity_override(content, has_continuity)
 
@@ -2620,15 +2625,18 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 "SELECT * FROM model_settings WHERE kind = ?", ("image",)
             ).fetchone()
         try:
-            has_credential = bool(credentials.get("image-model-api-key"))
+            has_credential = bool(
+                row and row["base_url"] and row["model"]
+                and credentials.get("image-model-api-key")
+            )
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         base_url = row["base_url"] if row else ""
         model = row["model"] if row else ""
         return ImageModelSettingsOut(
-            provider="buming-openai-compatible",
+            provider="openai-compatible",
             baseUrl=base_url,
             model=model,
             hasCredential=has_credential,
@@ -2645,7 +2653,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             api_key = credentials.get("image-model-api-key")
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         if not api_key:
             raise HTTPException(status_code=409, detail="系统凭据库中没有找到图像 API 密钥")
@@ -2657,15 +2665,18 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 "SELECT * FROM model_settings WHERE kind = ?", ("video",)
             ).fetchone()
         try:
-            has_credential = bool(credentials.get("video-model-api-key"))
+            has_credential = bool(
+                row and row["base_url"] and row["model"]
+                and credentials.get("video-model-api-key")
+            )
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         base_url = row["base_url"] if row else ""
         model = row["model"] if row else ""
         return VideoModelSettingsOut(
-            provider="shuikule-openai-compatible",
+            provider="openai-compatible",
             baseUrl=base_url,
             model=model,
             hasCredential=has_credential,
@@ -2682,7 +2693,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             api_key = credentials.get("video-model-api-key")
         except KeyringError as error:
             raise HTTPException(
-                status_code=503, detail="无法访问系统凭据库，请检查系统钥匙串服务"
+                status_code=503, detail="无法访问系统凭据库，请在API设置中点击“测试连接”重新授权"
             ) from error
         if not api_key:
             raise HTTPException(status_code=409, detail="系统凭据库中没有找到视频 API 密钥")
@@ -2861,14 +2872,16 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def state_image_prompt(asset: AssetItem, request: AssetImageGenerateRequest) -> str:
         if not request.stateLabel or not request.statePrompt:
             raise HTTPException(status_code=422, detail="剧情状态名称和状态描述不能为空")
-        return (
-            f"定向生成人物 {asset.name} 的剧情状态图：{request.stateLabel}。\n\n"
-            f"CHANGE：仅将服装、发型、配饰、妆容、伤势、表情与姿态调整为：{request.statePrompt}\n\n"
-            "PRESERVE EXACTLY：图1身份母版中的脸、骨相、五官间距、眼型、鼻型、唇形、年龄、"
-            "肤色与人物辨识度必须完全一致。生成单张真人摄影画面，只出现同一个人物；采用中性影棚背景，"
-            "人物从头到脚完整入镜，正面或轻微四分之三角度，面部清晰可辨。\n\n"
-            "ONLY CHANGE：上述剧情状态。不得输出四宫格、拼图、多人、多张脸、文字、标签或资产卡排版。"
+        preservation = (
+            "必须保持身份母版中同一张脸、骨相、年龄与辨识度，只调整服装、发型、伤势或指定状态。"
+            if asset.kind == "character" else
+            "保持原有空间结构、出入口与主要布局，只调整指定陈设、时间、光照或损坏状态。" if asset.kind == "scene" else
+            "保持同一道具的基本形制、材质与尺寸关系，只调整指定磨损、破损、持有或使用状态。"
         )
+        return (f"为已确认资产 {asset.name} 生成单张剧情状态参考图：{request.stateLabel}。\n"
+                f"已确认视觉规范：{asset.referencePrompt}\nCHANGE：{request.statePrompt}\n"
+                f"PRESERVE EXACTLY：{preservation}沿用原有视觉风格。\n"
+                "ONLY CHANGE：上述明确指定的状态。不得输出四宫格、拼图、标签或资产卡排版。")
 
     def process_generation_job(job_id: str) -> None:
         with connect(database_path) as connection:
@@ -2880,9 +2893,11 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
 
         provider_task_id = job["provider_task_id"]
         recoverable = bool(provider_task_id)
+        submission_pending = False
         image_path: Path | None = None
         try:
             with connect(database_path) as connection:
+                is_recast = connection.execute('SELECT 1 FROM asset_recast_jobs WHERE job_id=?',(job_id,)).fetchone() is not None
                 asset_row = connection.execute(
                     "SELECT * FROM project_assets WHERE project_id = ?",
                     (job["project_id"],),
@@ -2898,7 +2913,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             )
             if job_asset is None:
                 raise HTTPException(status_code=404, detail="资产不存在")
-            if provider_task_id and not job_asset.identityMasterId:
+            if is_recast or (provider_task_id and not job_asset.identityMasterId):
                 request_prompt = job["prompt"]
                 reference_params: dict[str, list[str]] = {}
                 identity_reference_id = ""
@@ -2916,6 +2931,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 transport=model_transport, timeout=30, follow_redirects=True
             ) as client:
                 if not provider_task_id:
+                    submission_pending = True
                     created = client.post(
                         f"{api_root}/media/generate",
                         headers=headers,
@@ -2933,6 +2949,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                         },
                     )
                     if not created.is_success:
+                        # A definite client-side rejection can be retried by the
+                        # user. A server failure may have accepted the task.
+                        submission_pending = created.status_code >= 500
                         raise HTTPException(
                             status_code=502,
                             detail=f"图像服务创建任务失败（HTTP {created.status_code}）",
@@ -2948,6 +2967,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     if not provider_task_id:
                         raise HTTPException(status_code=502, detail="图像服务没有返回任务编号")
                     recoverable = True
+                    submission_pending = False
                     with connect(database_path) as connection:
                         connection.execute(
                             """
@@ -3052,7 +3072,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                             "items": [
                                 item.model_copy(
                                     update={
-                                        "referenceImages": [*item.referenceImages, image]
+                                        "referenceImages": [*item.referenceImages, image],
+                                        **({"status": "draft"} if is_recast else {}),
                                     }
                                 )
                                 if item.id == job["asset_id"]
@@ -3093,7 +3114,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 message = f"图像服务连接中断：{type(error).__name__}"
             else:
                 message = str(error) or type(error).__name__
-            status = "interrupted" if recoverable else "failed"
+            status = "interrupted" if recoverable or submission_pending else "failed"
+            if submission_pending and not provider_task_id:
+                message = "图片提交结果未知，未自动重发；请先核对服务商任务记录以免重复扣费。" + message
             with connect(database_path) as connection:
                 connection.execute(
                     """
@@ -3105,7 +3128,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 )
         sync_service.mark_dirty()
 
-    def process_generation_batch(batch_id: str) -> None:
+    def process_generation_batch(batch_id: str, should_pause=None) -> None:
         with batch_guard:
             if batch_id in active_asset_batches:
                 return
@@ -3113,6 +3136,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         try:
             concurrency = image_model_settings().concurrency
             while True:
+                if should_pause and should_pause():
+                    return
                 claimed_ids: list[str] = []
                 with connect(database_path) as connection:
                     queued = connection.execute(
@@ -3181,8 +3206,50 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         temporary_path: Path | None = None
         continuity_warning = ""
         try:
+            # Queue acknowledgement never waits for paid text compilation.
+            # Save a successful compilation before uploading or calling /prompt;
+            # polling/recovery of an existing provider ID never recompiles it.
+            if not provider_task_id:
+                with connect(database_path) as connection:
+                    reused_jobs(connection,job['project_id'],job['batch_id'],resolved_data_dir,check_hash=True)
             settings = configured_comfyui_video_settings()
             workflow_template = json.loads(settings.workflowJson)
+            with connect(database_path) as connection:
+                snapshot = connection.execute("SELECT * FROM video_prompt_snapshots WHERE job_id=?", (job['id'],)).fetchone()
+            if snapshot and not provider_task_id:
+                source = json.loads(snapshot['payload'])
+                original = json.loads(job['reference_assets'])
+                full = [ref for ref in original if ref.get('role')=='continuity'] + references_from_items(source['items'])
+                references = fit_h3_references(full,reference_capacity(workflow_template))
+                if references != original:
+                    with connect(database_path) as connection:
+                        connection.execute('UPDATE video_generation_jobs SET reference_assets=?,prompt=?,updated_at=? WHERE id=?',(json.dumps(references,ensure_ascii=False),'参考图已完整重绑，等待重新编译',utc_now(),job['id']))
+                        source['referenceAudit'] = reference_audit(full,references)
+                        connection.execute("UPDATE video_prompt_snapshots SET status='pending',payload=? WHERE job_id=?",(json.dumps(source,ensure_ascii=False),job['id']))
+                        job=connection.execute('SELECT * FROM video_generation_jobs WHERE id=?',(job['id'],)).fetchone()
+                        snapshot=connection.execute('SELECT * FROM video_prompt_snapshots WHERE job_id=?',(job['id'],)).fetchone()
+            workflow_template = expand_reference_workflow(workflow_template,len(json.loads(job['reference_assets'])))
+            if snapshot and snapshot['status'] == 'pending' and not provider_task_id:
+                source = json.loads(snapshot['payload'])
+                compiled = generate_h3_reference_prompt(
+                    [VideoProductionPlanItem.model_validate(item) for item in source['items']],
+                    json.loads(job['reference_assets']), job['seconds'],
+                    AssetStandardSettings.model_validate(source['standard']), job['id'],
+                    user_template=source.get('promptTemplate',{}).get('content',USER_LIVE_ACTION_TEMPLATE),
+                    asset_contracts=source.get('assetContracts',{}),
+                )
+                with connect(database_path) as connection:
+                    connection.execute("UPDATE video_generation_jobs SET prompt=?,updated_at=? WHERE id=?", (compiled,utc_now(),job['id']))
+                    connection.execute("UPDATE video_prompt_snapshots SET status='compiled' WHERE job_id=?", (job['id'],))
+                    job = connection.execute('SELECT * FROM video_generation_jobs WHERE id=?', (job['id'],)).fetchone()
+            if snapshot and not provider_task_id:
+                frozen = json.loads(snapshot['payload'])
+                entries = [entry for item in frozen['items']
+                           for entry in h3_dialogue_contract_entries(h3_exact_dialogue_contract(item['prompt']))]
+                try:
+                    validate_speech_execution(job['prompt'], entries, json.loads(job['reference_assets']))
+                except ValueError as error:
+                    raise HTTPException(409, str(error)) from error
             placeholders = comfyui_workflow_placeholders(workflow_template)
             reference_indexes = sorted(
                 int(name.rsplit("_", 1)[-1])
@@ -3281,6 +3348,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
 
                 workflow = render_comfyui_workflow(workflow_template, replacements)
                 if not provider_task_id:
+                    with connect(database_path) as connection:
+                        reused_jobs(connection,job['project_id'],job['batch_id'],resolved_data_dir,check_hash=True)
                     created = client.post(
                         f"{settings.baseUrl}/prompt",
                         json={
@@ -3729,6 +3798,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             if batch["backend"] == "comfyui":
                 while True:
                     with connect(database_path) as connection:
+                        if connection.execute('SELECT 1 FROM video_batch_holds WHERE batch_id=?',(batch_id,)).fetchone():
+                            connection.execute("UPDATE video_generation_jobs SET status='interrupted',error='人物一致性核验中，原队列暂停',updated_at=? WHERE batch_id=? AND status='queued'",(utc_now(),batch_id))
+                            return
                         queued = connection.execute(
                             """
                             SELECT id FROM video_generation_jobs
@@ -3862,6 +3934,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         finally:
             with batch_guard:
                 active_video_batches.discard(batch_id)
+            finish_automatic_exports(batch_id)
 
     @application.get("/api/settings/text-model", response_model=TextModelSettingsOut)
     def get_text_model_settings() -> TextModelSettingsOut:
@@ -3897,6 +3970,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         "/api/settings/text-model/test", response_model=TextModelConnectionOut
     )
     def test_text_model_connection() -> TextModelConnectionOut:
+        retry_credential_access('text-model-api-key')
         settings, api_key = text_model_credentials()
 
         models_url = (
@@ -3936,11 +4010,14 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 status_code=502,
                 detail=f"连接成功，但模型列表中没有 {settings.model}",
             )
+        availability = text_channel_availability(refresh=True)
+        if availability.get('available') is False:
+            raise HTTPException(502, availability['message'])
         return TextModelConnectionOut(
             connected=True,
             model=settings.model,
             latencyMs=latency_ms,
-            message="鉴权成功，模型可用",
+            message="鉴权成功；" + (availability['message'] if availability.get('supported') else "模型已列出，服务商未提供免费渠道预检。"),
         )
 
     @application.get("/api/settings/image-model", response_model=ImageModelSettingsOut)
@@ -3978,6 +4055,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         "/api/settings/image-model/test", response_model=TextModelConnectionOut
     )
     def test_image_model_connection() -> TextModelConnectionOut:
+        retry_credential_access('image-model-api-key')
         settings, api_key = image_model_credentials()
         models_url = (
             f"{settings.baseUrl}/models"
@@ -4060,6 +4138,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         "/api/settings/video-model/test", response_model=TextModelConnectionOut
     )
     def test_video_model_connection() -> TextModelConnectionOut:
+        retry_credential_access('video-model-api-key')
         settings, api_key = video_model_credentials()
         models_url = (
             f"{settings.baseUrl}/models"
@@ -4311,6 +4390,12 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             ).fetchone()
             if project is None:
                 raise HTTPException(status_code=404, detail="项目不存在")
+            previous = connection.execute("SELECT * FROM project_sources WHERE project_id=?", (project_id,)).fetchone()
+            if previous and previous["title"] == payload.title and previous["content"] == payload.content:
+                return row_to_source(previous)
+            if previous:
+                retain_source(connection, project_id, previous)
+            retain_source(connection, project_id, {"title": payload.title, "content": payload.content})
             connection.execute(
                 """
                 INSERT INTO project_sources (
@@ -4351,7 +4436,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     @application.post(
         "/api/projects/{project_id}/analysis", response_model=StoryAnalysisOut
     )
-    def analyze_project(project_id: str) -> StoryAnalysisOut:
+    def analyze_project(project_id: str, payload: AnalysisRequest | None = None) -> StoryAnalysisOut:
         now = utc_now()
         with connect(database_path) as connection:
             source = connection.execute(
@@ -4359,7 +4444,11 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             ).fetchone()
             if source is None:
                 raise HTTPException(status_code=409, detail="请先保存小说原文")
-            payload = analyze_story(source["content"])
+            scope = payload or AnalysisRequest()
+            try:
+                payload = analyze_story(source["content"], scope.startChapter, scope.chapterCount)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
             connection.execute(
                 """
                 INSERT INTO project_analyses (
@@ -4373,7 +4462,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """,
                 (
                     project_id,
-                    "local-v1",
+                    "local-v2",
                     json.dumps(payload, ensure_ascii=False),
                     source["updated_at"],
                     now,
@@ -4409,6 +4498,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             ).fetchone()
         if source is None:
             raise HTTPException(status_code=409, detail="请先保存小说原文")
+
+        if len(source["content"]) > 60_000:
+            raise HTTPException(413, "长篇原文请使用‘长篇连续改编’，自动分章理解并生成全剧总纲，无需覆盖原文")
 
         settings, api_key = text_model_credentials()
         chat_url = (
@@ -4472,6 +4564,13 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             ).fetchone()
         return row_to_script_plan(row)
 
+    def require_valid_published_scope(project_id):
+        with connect(database_path) as connection:
+            row = connection.execute('SELECT plan_updated_at FROM project_screenplays WHERE project_id=?', (project_id,)).fetchone()
+            issue = published_scope_issue(connection, project_id, row['plan_updated_at']) if row else None
+        if issue:
+            raise HTTPException(409, issue)
+
     @application.get(
         "/api/projects/{project_id}/screenplay", response_model=ScreenplayOut | None
     )
@@ -4485,7 +4584,13 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             row = connection.execute(
                 "SELECT * FROM project_screenplays WHERE project_id = ?", (project_id,)
             ).fetchone()
-        return row_to_screenplay(row) if row else None
+            if row:
+                result = row_to_screenplay(row)
+                result.sourceScopeIssue = published_scope_issue(connection, project_id, row['plan_updated_at'])
+                if result.sourceScopeIssue:
+                    result.status = 'draft'  # Retained old approval is not valid for a wrong source scope.
+                return result
+        return None
 
     @application.put(
         "/api/projects/{project_id}/screenplay", response_model=ScreenplayOut
@@ -4550,6 +4655,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def refine_screenplay_episode(
         project_id: str, episode_number: int
     ) -> ScreenplayOut:
+        require_valid_published_scope(project_id)
         with connect(database_path) as connection:
             row = connection.execute(
                 "SELECT * FROM project_screenplays WHERE project_id = ?", (project_id,)
@@ -4575,10 +4681,15 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         if episode_number < 1 or episode_number > screenplay.episodeCount:
             raise HTTPException(status_code=404, detail="剧集不存在")
         current_episode = screenplay.episodes[episode_number - 1]
-        segments = split_source_into_episode_segments(
-            source["content"], screenplay.episodeCount
-        )
-        source_range, source_segment, chapter_headings = segments[episode_number - 1]
+        with connect(database_path) as connection:
+            assigned = published_episode_range(connection, project_id, row["plan_updated_at"], episode_number)
+        if assigned:
+            source_range = assigned["sourceRange"]
+            source_segment = source["content"][assigned["start"]:assigned["end"]]
+            chapter_headings = assigned["sourceRefs"]
+        else:
+            segments = split_source_into_episode_segments(source["content"], screenplay.episodeCount)
+            source_range, source_segment, chapter_headings = segments[episode_number - 1]
 
         settings, api_key = text_model_credentials()
         chat_url = (
@@ -4606,6 +4717,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                                 exclude={"fidelityStatus", "fidelityNotes"}
                             ),
                             screenplay.targetSeconds,
+                            allowed_source_refs=chapter_headings,
                         ),
                         "temperature": 0.1,
                         "max_tokens": 6000,
@@ -4648,17 +4760,19 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 status_code=502,
                 detail="模型改变了集号、目标时长或场次结构，旧稿已保留",
             )
-        allowed_references = set(chapter_headings)
+        allowed_references = list(dict.fromkeys(chapter_headings))
         for scene in refined.scenes:
-            references = set(scene.sourceRefs)
-            references.update(beat.sourceRef for beat in scene.beats)
-            if not scene.beats or not scene.sourceRefs or (
-                allowed_references and not references.issubset(allowed_references)
-            ):
-                raise HTTPException(
-                    status_code=502,
-                    detail="模型返回的原文依据不完整或包含不存在的章节，旧稿已保留",
-                )
+            if not scene.beats or not scene.sourceRefs:
+                raise HTTPException(502, f"第{episode_number}集AI复核未采用：第{scene.index}场缺少正文或章节标注。原稿保留，可直接确认进入分镜。")
+            normalized = [canonical_source_reference(ref, allowed_references) for ref in scene.sourceRefs]
+            if any(ref is None for ref in normalized):
+                raise HTTPException(502, f"第{episode_number}集AI复核未采用：第{scene.index}场章节标注无法对应当前原文。原稿保留，可直接确认进入分镜。")
+            scene.sourceRefs = list(dict.fromkeys(normalized))
+            for index, beat in enumerate(scene.beats, 1):
+                ref = canonical_source_reference(beat.sourceRef, allowed_references)
+                if ref is None:
+                    raise HTTPException(502, f"第{episode_number}集AI复核未采用：第{scene.index}场第{index}条章节标注无法对应当前原文。原稿保留，可直接确认进入分镜。")
+                beat.sourceRef = ref
 
         refined.sourceRange = source_range
         refined.fidelityStatus = result.fidelityStatus
@@ -4724,7 +4838,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     @application.post(
         "/api/projects/{project_id}/screenplay/approve", response_model=ScreenplayOut
     )
-    def approve_screenplay(project_id: str) -> ScreenplayOut:
+    def approve_screenplay(project_id: str, payload: ScreenplayApprovalRequest | None = None) -> ScreenplayOut:
+        require_valid_published_scope(project_id)
         now = utc_now()
         with connect(database_path) as connection:
             row = connection.execute(
@@ -4746,21 +4861,30 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     status_code=409,
                     detail="原文或剧本策划已经更新，请重新生成逐场剧本",
                 )
+            if payload and payload.expectedUpdatedAt and row["updated_at"] != payload.expectedUpdatedAt:
+                raise HTTPException(409, "剧本已在其他页面更新，请刷新后确认当前版本")
             screenplay = apply_screenplay_quality_checks(
                 normalize_screenplay_timing(
                     ScreenplayPayload.model_validate(json.loads(row["payload"]))
                 )
             )
-            if not screenplay_within_timing_tolerance(screenplay):
+            try:
+                validate_screenplay_structure(screenplay)
+            except ValueError as error:
+                raise HTTPException(409, "剧本正文结构不完整，请编辑保存后再确认") from error
+            accept_draft = bool(payload and payload.acceptCurrentDraft)
+            if not screenplay_within_timing_tolerance(screenplay) and not accept_draft:
                 raise HTTPException(
                     status_code=409,
                     detail="仍有剧集超出目标时长 ±10 秒，请编辑并保存后再确认",
                 )
-            if not screenplay_fidelity_ready(screenplay):
+            if not screenplay_fidelity_ready(screenplay) and not accept_draft:
                 raise HTTPException(
                     status_code=409,
-                    detail="仍有剧集尚未通过原著忠实度复核，请逐集复核后再确认",
+                    detail="本稿尚未通过AI复核；可采用当前稿人工确认，AI复核为可选项",
                 )
+            screenplay.approvalBasis = ("ai-assisted" if screenplay_fidelity_ready(screenplay)
+                                        and screenplay_within_timing_tolerance(screenplay) else "human")
             connection.execute(
                 """
                 UPDATE project_screenplays
@@ -4769,6 +4893,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """,
                 (screenplay.model_dump_json(), now, now, project_id),
             )
+            approve_published_batch(connection, project_id, row['plan_updated_at'], screenplay, now)
             approved = connection.execute(
                 "SELECT * FROM project_screenplays WHERE project_id = ?", (project_id,)
             ).fetchone()
@@ -4972,6 +5097,78 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             ).fetchall()
         return [row_to_storyboard(row) for row in rows]
 
+    @application.get('/api/projects/{project_id}/storyboards/semantic-preview')
+    def preview_semantic_storyboards(project_id: str, aspectRatio: Literal["16:9","9:16"] | None = None):
+        require_valid_published_scope(project_id)
+        with connect(database_path) as connection:
+            row=connection.execute('SELECT * FROM project_screenplays WHERE project_id=?',(project_id,)).fetchone()
+            if not row or row['status']!='approved':raise HTTPException(409,'请先采用剧本')
+            asset=connection.execute('SELECT payload FROM project_assets WHERE project_id=?',(project_id,)).fetchone()
+            prior=connection.execute('SELECT aspect_ratio FROM project_storyboards WHERE project_id=? ORDER BY episode_number LIMIT 1',(project_id,)).fetchone()
+            ratio=aspectRatio or (prior['aspect_ratio'] if prior else '16:9')
+            board_version=connection.execute('SELECT MAX(updated_at) FROM project_storyboards WHERE project_id=?',(project_id,)).fetchone()[0] or ''
+        names={x['name'] for x in json.loads(asset['payload'])['items'] if x['kind']=='character'} if asset else set()
+        screenplay=ScreenplayPayload.model_validate(json.loads(row['payload']));boards=[];missing=[]
+        for episode in screenplay.episodes:
+            try:
+                bps=storyboard_group_blueprints(episode,semantic=True)
+                groups=[StoryboardGroup.model_validate(g) for g in compile_quick_groups(episode.model_dump(),bps,aspect_ratio=ratio)]
+                for group in groups:group.videoPrompt=compile_storyboard_group_prompt(group)
+                board=StoryboardPayload(segmentationVersion=SEMANTIC_VERSION,episodeNumber=episode.episodeNumber,episodeTitle=episode.title,
+                    styleBible='本地结构预览；导演模板将在实际提示词编译时应用。',groups=groups,continuityNotes=['保持原话、完整动作与自然句读。'])
+                validate_storyboard_structure(board,episode,bps)
+            except ValueError as error:raise HTTPException(422,f'第{episode.episodeNumber}集：{error}') from error
+            boards.append(board)
+            for subject in dict.fromkeys(name for group in groups for name in group.subjects):
+                if subject not in names and subject not in ('场景环境','无','无人物'):missing.append(dict(episodeNumber=episode.episodeNumber,name=subject))
+        return dict(screenplayUpdatedAt=row['updated_at'],storyboardUpdatedAt=board_version,segmentationVersion=SEMANTIC_VERSION,boards=boards,missingCharacters=missing,
+                    persisted=False,paidCalls=0,aspectRatio=ratio)
+
+    register_storyboard_revisions(application,database_path,connect,preview_semantic_storyboards,get_storyboards,utc_now,assert_asset_automation_idle)
+
+    @application.post('/api/projects/{project_id}/storyboards/quick-build/all', response_model=list[StoryboardOut])
+    def quick_build_storyboards(project_id: str, payload: QuickStoryboardRequest):
+        require_valid_published_scope(project_id)
+        with connect(database_path) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            row = connection.execute('SELECT * FROM project_screenplays WHERE project_id=?', (project_id,)).fetchone()
+            source = connection.execute('SELECT updated_at FROM project_sources WHERE project_id=?', (project_id,)).fetchone()
+            plan = connection.execute('SELECT updated_at FROM project_script_plans WHERE project_id=?', (project_id,)).fetchone()
+            if (not row or row['status'] != 'approved' or not source or not plan
+                or row['updated_at'] != payload.screenplayUpdatedAt
+                or row['source_updated_at'] != source['updated_at'] or row['plan_updated_at'] != plan['updated_at']):
+                raise HTTPException(409, '剧本版本已变化或尚未采用，请刷新当前剧本后继续')
+            assert_asset_automation_idle(connection, project_id)
+            screenplay = ScreenplayPayload.model_validate(json.loads(row['payload']))
+            for episode in screenplay.episodes:
+                saved = connection.execute('SELECT screenplay_updated_at FROM project_storyboards WHERE project_id=? AND episode_number=?',
+                                           (project_id, episode.episodeNumber)).fetchone()
+                if saved and saved['screenplay_updated_at'] == row['updated_at']:
+                    continue  # Existing AI/user-authored shots remain untouched.
+                blueprints = storyboard_group_blueprints(episode, semantic=True)
+                groups = [StoryboardGroup.model_validate(value) for value in compile_quick_groups(
+                    episode.model_dump(), blueprints, aspect_ratio=payload.aspectRatio)]
+                for group in groups:
+                    group.videoPrompt = compile_storyboard_group_prompt(group)
+                storyboard = StoryboardPayload(segmentationVersion=SEMANTIC_VERSION,episodeNumber=episode.episodeNumber, episodeTitle=episode.title,
+                    styleBible='本地快捷分镜草稿：沿用当前项目资产风格，依据已采用剧本拆分动作、台词与时间轴；可选AI精修。',
+                    groups=groups, continuityNotes=['同场承接人物状态、动作和空间关系；换场依据剧本。',
+                        '这是本地基础编排，未经过AI导演精修，也不代表视频首尾帧已绑定。'])
+                try:
+                    validate_storyboard_structure(storyboard, episode, blueprints)
+                except ValueError as error:
+                    raise HTTPException(422, f'第{episode.episodeNumber}集无法快速拆镜：{error}') from error
+                connection.execute('''INSERT INTO project_storyboards VALUES(?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(project_id,episode_number) DO UPDATE SET model=excluded.model,
+                    target_model=excluded.target_model,aspect_ratio=excluded.aspect_ratio,fps=excluded.fps,
+                    total_seconds=excluded.total_seconds,payload=excluded.payload,
+                    screenplay_updated_at=excluded.screenplay_updated_at,updated_at=excluded.updated_at''',
+                    (project_id, episode.episodeNumber, 'local-screenplay-compiler-v1', payload.targetModel,
+                     payload.aspectRatio, 24, episode.estimatedSeconds, storyboard.model_dump_json(), row['updated_at'], utc_now()))
+            connection.execute("UPDATE projects SET stage='storyboard',updated_at=? WHERE id=?", (utc_now(), project_id))
+            return [row_to_storyboard(item) for item in connection.execute(
+                'SELECT * FROM project_storyboards WHERE project_id=? ORDER BY episode_number', (project_id,))]
+
     @application.post(
         "/api/projects/{project_id}/storyboards/{episode_number}",
         response_model=StoryboardOut,
@@ -4981,6 +5178,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         episode_number: int,
         payload: StoryboardGenerateRequest,
     ) -> StoryboardOut:
+        require_valid_published_scope(project_id)
         with connect(database_path) as connection:
             screenplay_row = connection.execute(
                 "SELECT * FROM project_screenplays WHERE project_id = ?", (project_id,)
@@ -5009,7 +5207,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         if episode_number < 1 or episode_number > screenplay.episodeCount:
             raise HTTPException(status_code=404, detail="剧集不存在")
         episode = screenplay.episodes[episode_number - 1]
-        blueprints = storyboard_group_blueprints(episode)
+        blueprints = storyboard_group_blueprints(episode, semantic=payload.segmentationVersion==SEMANTIC_VERSION)
 
         settings, api_key = text_model_credentials()
         chat_url = (
@@ -5098,6 +5296,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     continuity_notes.append(note)
 
         storyboard = StoryboardPayload(
+            segmentationVersion=payload.segmentationVersion,
             episodeNumber=episode.episodeNumber,
             episodeTitle=episode_title,
             styleBible=style_bible,
@@ -5186,7 +5385,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         if episode_number < 1 or episode_number > screenplay.episodeCount:
             raise HTTPException(status_code=404, detail="剧集不存在")
         episode = screenplay.episodes[episode_number - 1]
-        blueprints = storyboard_group_blueprints(episode)
+        if 'segmentationVersion' not in payload.model_fields_set:
+            payload.segmentationVersion=json.loads(storyboard_row['payload']).get('segmentationVersion','legacy-fixed-v1')
+        blueprints = storyboard_group_blueprints(episode, semantic=payload.segmentationVersion==SEMANTIC_VERSION)
         try:
             validate_storyboard_structure(payload, episode, blueprints)
         except ValueError as error:
@@ -5256,10 +5457,33 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             raise HTTPException(status_code=409, detail="请先建立一致性资产库")
         return storyboard_rows, asset_row, saved_plan
 
+    def build_current_video_plan(storyboard_rows, asset_row):
+        with connect(database_path) as connection:
+            # Preview only needs public configuration metadata. Do not access
+            # credentials, contact a provider, or test a cloud workflow here.
+            backend = connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
+            if backend and backend['model'] == 'comfyui':
+                selected = connection.execute('SELECT workflow_name FROM comfyui_video_settings WHERE id=1').fetchone()
+                fallback = selected['workflow_name'] if selected else ''
+            else:
+                selected = connection.execute("SELECT model FROM model_settings WHERE kind='video'").fetchone()
+                fallback = selected['model'] if selected else ''
+            result = build_video_plan_items(storyboard_rows, asset_row, fallback or '')
+            apply_batch_reference_choices(connection, asset_row["project_id"], result[0])
+        for item in result[0]:
+            for reference in item.assetReferences:
+                if not reference.requiresStateSelection and asset_reference_file_path(asset_row['project_id'], reference.assetId, reference.imageId) is None:
+                    item.blockingReasons.append(f"{reference.name} 的主参考图文件不存在")
+                    item.ready = False
+                if reference.identityMasterId and asset_identity_master_file_path(asset_row['project_id'], reference.assetId, reference.identityMasterId) is None:
+                    item.blockingReasons.append(f"{reference.name} 的身份母版文件不存在")
+                    item.ready = False
+        return result
+
     def selected_video_plan_items(project_id: str) -> list[VideoProductionPlanItem]:
         storyboard_rows, asset_row, saved_plan = video_plan_inputs(project_id)
         items, storyboard_updated_at, asset_library_updated_at = (
-            build_video_plan_items(storyboard_rows, asset_row)
+            build_current_video_plan(storyboard_rows, asset_row)
         )
         if (
             saved_plan is None
@@ -5279,6 +5503,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         ]
         if not selected_items or len(selected_items) != len(selection.selectedItemIds):
             raise HTTPException(status_code=409, detail="视频生产清单为空或包含过期镜头组")
+        if any(reference.requiresStateSelection for item in selected_items for reference in item.assetReferences):
+            raise HTTPException(409, "生产清单尚有多状态资产未明确选择参考图")
         if any(not item.ready for item in selected_items):
             raise HTTPException(status_code=409, detail="视频生产清单中仍有未就绪镜头组")
         return selected_items
@@ -5326,7 +5552,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def get_video_production_plan(project_id: str) -> VideoProductionPlanOut:
         storyboard_rows, asset_row, saved_plan = video_plan_inputs(project_id)
         items, storyboard_updated_at, asset_library_updated_at = (
-            build_video_plan_items(storyboard_rows, asset_row)
+            build_current_video_plan(storyboard_rows, asset_row)
         )
         current = bool(
             saved_plan
@@ -5338,9 +5564,18 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             if saved_plan
             else VideoPlanSelectionPayload(selectedItemIds=[])
         )
-        apply_video_reference_image_ids(items, selection.referenceImageIds)
+        if current:
+            apply_video_reference_image_ids(items, selection.referenceImageIds)
+        with connect(database_path) as connection:
+            batch_items, batch_issue = current_batch_scope(connection, project_id, items)
+            backend_row = connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
+            fingerprint = submission_fingerprint(storyboard_updated_at, asset_library_updated_at, batch_items, backend_row['model'] if backend_row else 'api')
+            submitted = find_video_submission(connection,project_id,storyboard_updated_at,asset_library_updated_at,batch_items,backend_row['model'] if backend_row else 'api')
+            continuation = latest_continuation(connection,project_id,batch_items,storyboard_updated_at,asset_library_updated_at,resolved_data_dir) if backend_row and backend_row['model']=='comfyui' else None
         item_ids = {item.id for item in items}
         return VideoProductionPlanOut(
+            batchItemIds=[item.id for item in batch_items], batchIssue=batch_issue, batchSubmitted=bool(submitted),
+            continuation=continuation,
             projectId=project_id,
             items=items,
             selectedItemIds=[
@@ -5362,7 +5597,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     ) -> VideoProductionPlanOut:
         storyboard_rows, asset_row, _ = video_plan_inputs(project_id)
         items, storyboard_updated_at, asset_library_updated_at = (
-            build_video_plan_items(storyboard_rows, asset_row)
+            build_current_video_plan(storyboard_rows, asset_row)
         )
         items_by_id = {item.id: item for item in items}
         if any(item_id not in payload.itemIds for item_id in payload.referenceImageIds):
@@ -5378,6 +5613,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     status_code=409,
                     detail=f"第 {item.episodeNumber} 集镜头组 {item.groupIndex} 尚未就绪",
                 )
+            for reference in item.assetReferences:
+                if reference.requiresStateSelection and not payload.referenceImageIds.get(item_id, {}).get(reference.assetId):
+                    raise HTTPException(409, f"{reference.name} 在本批有多个状态，请为镜头组 {item.groupIndex} 明确选择图片")
             references_by_asset = {
                 reference.assetId: reference for reference in item.assetReferences
             }
@@ -5444,8 +5682,84 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         response_model=list[ProjectTaskOut],
     )
     def queue_video_production_plan(
-        project_id: str, background_tasks: BackgroundTasks
+        project_id: str, background_tasks: BackgroundTasks, payload: VideoQueueRequest | None = None,
     ) -> list[ProjectTaskOut]:
+        with video_submission_lock:
+            return enqueue_video_production_plan(project_id, background_tasks, payload)
+
+    def enqueue_video_production_plan(project_id, background_tasks, payload):
+        require_valid_published_scope(project_id)
+        continuation = None
+        continuation_data = None
+        if payload and payload.continuation and (payload.itemIds is not None or payload.testClipCount or payload.replaceRejectedBatch):
+            raise HTTPException(422,'整集续做不能混用重制、测试数量或手动选组')
+        if payload and payload.testClipCount and payload.itemIds is not None:
+            raise HTTPException(422,'少量效果测试只能从本批第一组开始，不能混用手动选组')
+        with connect(database_path) as connection:
+            if payload and payload.replaceRejectedBatch:
+                if payload.itemIds is not None:raise HTTPException(409,'人物纠正需要从本批首组重新制作，不能继承旧片的错误终帧')
+                if not connection.execute('SELECT 1 FROM video_batch_holds WHERE project_id=? AND batch_id=?',(project_id,payload.replaceRejectedBatch)).fetchone():raise HTTPException(409,'待纠正的批次不属于本项目或未被暂停')
+            elif not (payload and payload.continuation):
+                latest=connection.execute('SELECT batch_id FROM video_generation_jobs WHERE project_id=? ORDER BY created_at DESC LIMIT 1',(project_id,)).fetchone()
+                if latest:require_video_batch_unheld(connection,project_id,latest['batch_id'])
+        storyboard_rows, asset_row, saved_plan = video_plan_inputs(project_id)
+        all_plan_items, storyboard_version, asset_version = build_current_video_plan(storyboard_rows, asset_row)
+        fingerprint = None
+        if payload:
+            if payload.storyboardUpdatedAt != storyboard_version or payload.assetLibraryUpdatedAt != asset_version:
+                raise HTTPException(409, '分镜或资产已更新，请刷新后再生成，未提交任何任务')
+            with connect(database_path) as connection:
+                scoped_items, scope_issue = current_batch_scope(connection, project_id, all_plan_items)
+                if payload.continuation:
+                    backend_row=connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
+                    if not backend_row or backend_row['model']!='comfyui':raise HTTPException(409,'整集续做目前只支持H3通道')
+                    if saved_plan and saved_plan['storyboard_updated_at']==storyboard_version and saved_plan['asset_library_updated_at']==asset_version:
+                        apply_video_reference_image_ids(all_plan_items,json.loads(saved_plan['payload']).get('referenceImageIds',{}))
+                    continuation,continuation_data,selected_items=source_context(connection,project_id,payload.continuation.sourceBatchId,scoped_items,storyboard_version,asset_version,resolved_data_dir)
+                    if continuation['sourceFingerprint']!=payload.continuation.sourceFingerprint:
+                        raise HTTPException(409,'来源片段或验收状态已变化，请刷新后续做')
+            if payload.continuation:
+                pass  # The server determines precisely the remainder of one episode.
+            elif payload.itemIds is None:
+                if scope_issue: raise HTTPException(409, scope_issue)
+                selected_items = scoped_items
+            else:
+                requested = set(payload.itemIds)
+                selected_items = [item for item in all_plan_items if item.id in requested]
+                if len(selected_items) != len(payload.itemIds):
+                    raise HTTPException(422, '所选镜头重复或已不存在，请刷新后重试')
+            if not selected_items:
+                raise HTTPException(409, '本批还没有可生成的分镜')
+            if payload.testClipCount:
+                selected_items = sorted(selected_items,key=lambda item:(item.episodeNumber,item.groupIndex))
+                if len(selected_items)<payload.testClipCount:
+                    raise HTTPException(409,'本批分镜不足所选测试数量，请刷新后重选')
+                selected_items=selected_items[:payload.testClipCount]
+            by_id = {item.id:item for item in selected_items}
+            for item_id, choices in payload.referenceImageIds.items():
+                item = by_id.get(item_id)
+                if item is None: raise HTTPException(422, '状态图不属于本次镜头组')
+                refs = {ref.assetId:ref for ref in item.assetReferences}
+                for asset_id, image_id in choices.items():
+                    if asset_id not in refs or image_id not in {image.id for image in refs[asset_id].availableImages}:
+                        raise HTTPException(422, '所选状态图不属于本项目镜头资产')
+            apply_video_reference_image_ids(selected_items, payload.referenceImageIds)
+            for item in selected_items:
+                if not item.ready:
+                    raise HTTPException(409, f'第 {item.episodeNumber} 集第 {item.groupIndex} 组：' + '；'.join(item.blockingReasons))
+                for ref in item.assetReferences:
+                    if ref.requiresStateSelection: raise HTTPException(409, f'第 {item.episodeNumber} 集第 {item.groupIndex} 组的 {ref.name} 有多个状态，请在镜头详情选一次参考图')
+            # Duplicate detection precedes credentials/cloud preflight: refreshing
+            # or retrying a response cannot spend text or GPU resources twice.
+            with connect(database_path) as connection:
+                backend_row = connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
+                continuation_signature=continuation['sourceFingerprint'] if continuation else None
+                fingerprint = submission_fingerprint(storyboard_version, asset_version, selected_items, backend_row['model'] if backend_row else 'api', payload.replaceRejectedBatch,continuation_signature)
+                existing = find_video_submission(connection,project_id,storyboard_version,asset_version,selected_items,backend_row['model'] if backend_row else 'api',payload.replaceRejectedBatch,continuation_signature)
+                if existing:
+                    return [row_to_video_generation_task(row) for row in connection.execute('SELECT * FROM video_generation_jobs WHERE project_id=? AND batch_id=? ORDER BY created_at,id', (project_id,existing['batch_id']))]
+        else:
+            selected_items = selected_video_plan_items(project_id)
         backend = video_backend_settings()
         h3_reference_count = 0
         if not backend.configured:
@@ -5462,27 +5776,15 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             if tunnel_status.running and tunnel_status.project_id != project_id:
                 raise HTTPException(status_code=409, detail="临时通道正在被其他项目使用")
         else:
+            require_text_channel_available()
             comfy_settings = configured_comfyui_video_settings()
             require_comfyui_connection(comfy_settings)
             request_seconds = H3_REQUEST_SECONDS
             model_name = comfy_settings.model
-            workflow_placeholders = comfyui_workflow_placeholders(
-                json.loads(comfy_settings.workflowJson)
-            )
-            h3_reference_count = max(
-                (
-                    int(name.rsplit("_", 1)[-1])
-                    for name in workflow_placeholders
-                    if re.fullmatch(r"reference_[1-9][0-9]*", name)
-                ),
-                default=0,
-            )
-        selected_items = selected_video_plan_items(project_id)
-        storyboard_rows, asset_row, _ = video_plan_inputs(project_id)
-        all_plan_items, _, _ = build_video_plan_items(storyboard_rows, asset_row)
+            h3_reference_count = reference_capacity(json.loads(comfy_settings.workflowJson))
         all_plan_items_by_id = {item.id: item for item in all_plan_items}
         if backend.activeBackend == "comfyui":
-            sequence_error = h3_batch_sequence_error(selected_items)
+            sequence_error = h3_batch_sequence_error(selected_items, all_plan_items)
             if sequence_error:
                 raise HTTPException(status_code=422, detail=sequence_error)
         video_reference_files(project_id, selected_items)
@@ -5491,10 +5793,11 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """
                 SELECT id FROM video_generation_jobs
                 WHERE backend = ?
-                  AND status IN ('queued', 'running', 'interrupted')
+                  AND (status IN ('queued', 'running')
+                       OR (status = 'interrupted' AND project_id = ? AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)))
                 LIMIT 1
                 """,
-                (backend.activeBackend,),
+                (backend.activeBackend, project_id),
             ).fetchone()
         if active is not None:
             raise HTTPException(
@@ -5511,7 +5814,29 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             else pack_video_plan_items(selected_items, request_seconds)
         )
         pending_h3_jobs: dict[str, str] = {}
-        with connect(database_path) as connection:
+        with asset_library_write_lock, connect(database_path) as connection:
+            connection.execute('BEGIN IMMEDIATE')
+            # Recheck versions after potentially slow cloud connectivity checks.
+            current_assets = connection.execute('SELECT updated_at FROM project_assets WHERE project_id=?',(project_id,)).fetchone()
+            current_boards = connection.execute('SELECT MAX(updated_at) FROM project_storyboards WHERE project_id=?',(project_id,)).fetchone()[0]
+            if current_assets['updated_at'] != asset_version or current_boards != storyboard_version:
+                raise HTTPException(409, '分镜或资产已更新，请刷新后再生成，未提交任何任务')
+            if continuation:
+                fresh,_,_=source_context(connection,project_id,continuation['sourceBatchId'],scoped_items,storyboard_version,asset_version,resolved_data_dir)
+                if fresh['sourceFingerprint']!=continuation['sourceFingerprint']:
+                    raise HTTPException(409,'来源片段已变化，未提交续做任务')
+                connection.execute('INSERT INTO video_batch_continuations VALUES(?,?,?,?,?)',
+                                   (batch_id,project_id,continuation['sourceBatchId'],json.dumps(continuation_data,ensure_ascii=False),utc_now()))
+            if payload:
+                selection = VideoPlanSelectionPayload(selectedItemIds=[item.id for item in selected_items], referenceImageIds={item.id:{ref.assetId:ref.imageId for ref in item.assetReferences} for item in selected_items})
+                if continuation:
+                    reused_ids={clip['planItemId'] for clip in continuation_data['clips']}
+                    selection.referenceImageIds.update({item.id:{ref.assetId:ref.imageId for ref in item.assetReferences} for item in scoped_items if item.id in reused_ids})
+                connection.execute('''INSERT INTO video_production_plans(project_id,payload,storyboard_updated_at,asset_library_updated_at,updated_at) VALUES(?,?,?,?,?)
+                    ON CONFLICT(project_id) DO UPDATE SET payload=excluded.payload,storyboard_updated_at=excluded.storyboard_updated_at,asset_library_updated_at=excluded.asset_library_updated_at,updated_at=excluded.updated_at''', (project_id,selection.model_dump_json(),storyboard_version,asset_version,utc_now()))
+                connection.execute('INSERT INTO video_batch_submissions VALUES(?,?,?,?)', (batch_id,project_id,fingerprint,utc_now()))
+                if payload.autoExport:
+                    request_auto_export(connection,project_id,batch_id,utc_now)
             for items in video_batches:
                 now = utc_now()
                 job_id = str(uuid4())
@@ -5559,6 +5884,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                             item_ids.append(item.id)
                 references = list(references_by_id.values())
                 first_item = items[0]
+                job_seconds = int(sum(item.durationSeconds for item in items)) if backend.activeBackend=='comfyui' else request_seconds
                 if backend.activeBackend == "comfyui" and (
                     first_item.groupIndex > 1 or first_item.episodeNumber > 1
                 ):
@@ -5583,19 +5909,15 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                                 (project_id, previous_plan_item_id),
                             ).fetchone()
                         )
+                        if continuation and not pending_previous_id:
+                            clip=continuation_data['clips'][-1]
+                            previous_job={'id':clip['id'],'plan_item_id':clip['planItemId']}
                     else:
-                        previous_episode_prefix = f"e{first_item.episodeNumber - 1}-g"
-                        previous_job = connection.execute(
-                            """
-                            SELECT id, plan_item_id FROM video_generation_jobs
-                            WHERE project_id = ? AND plan_item_id LIKE ? AND status = 'completed'
-                            ORDER BY CAST(SUBSTR(plan_item_id, INSTR(plan_item_id, '-g') + 2)
-                                          AS INTEGER) DESC,
-                                     updated_at DESC
-                            LIMIT 1
-                            """,
-                            (project_id, f"{previous_episode_prefix}%"),
-                        ).fetchone()
+                        previous_items = [item for item in all_plan_items if item.episodeNumber == first_item.episodeNumber - 1]
+                        previous_plan_item_id = max(previous_items, key=lambda item:item.groupIndex).id if previous_items else ''
+                        pending_previous_id = pending_h3_jobs.get(previous_plan_item_id)
+                        previous_job = ({'id':pending_previous_id, 'plan_item_id':previous_plan_item_id} if pending_previous_id else connection.execute(
+                            "SELECT id,plan_item_id FROM video_generation_jobs WHERE project_id=? AND plan_item_id=? AND status='completed' ORDER BY updated_at DESC LIMIT 1", (project_id,previous_plan_item_id)).fetchone())
                     if previous_job is None:
                         raise HTTPException(
                             status_code=409,
@@ -5646,9 +5968,10 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     priority_text = "\n".join(
                         f"{item.purpose}\n{item.prompt}" for item in items
                     )
-                    references = fit_h3_references(
-                        references, h3_reference_count, priority_text
-                    )
+                    full_references = references
+                    try:references = fit_h3_references(references,h3_reference_count,priority_text)
+                    except ValueError as error:raise HTTPException(409,str(error)) from error
+                    audit = reference_audit(full_references,references)
                 last_item = items[-1]
                 group_label = (
                     str(first_item.groupIndex)
@@ -5668,17 +5991,15 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                         project_id,
                         batch_id,
                         "+".join(item.id for item in items),
-                        f"第 {first_item.episodeNumber} 集 · 镜头组 {group_label}（{request_seconds}秒）",
+                        ("效果测试 · " if payload and payload.testClipCount else "") + f"第 {first_item.episodeNumber} 集 · 镜头组 {group_label}（{job_seconds}秒）",
                         (
-                            generate_h3_reference_prompt(
-                                items, references, request_seconds
-                            )
+                            "视频提示词待后台编译（任务与进度已保存）"
                             if backend.activeBackend == "comfyui"
                             else build_video_batch_prompt(
                                 items, request_seconds, model_name
                             )
                         ),
-                        request_seconds,
+                        job_seconds,
                         first_item.aspectRatio,
                         json.dumps(references, ensure_ascii=False),
                         model_name,
@@ -5688,6 +6009,11 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     ),
                 )
                 if backend.activeBackend == "comfyui":
+                    snapshot = dict(items=[item.model_dump() for item in items], standard=json.loads(asset_row['payload']).get('standard',{}), referenceAudit=audit)
+                    snapshot['assetContracts']=reference_asset_contracts(json.loads(asset_row['payload']),references)
+                    if snapshot['standard'].get('visualStandard','live-action')=='live-action':
+                        snapshot['promptTemplate']=user_h3_template_info()
+                    connection.execute('INSERT INTO video_prompt_snapshots(job_id,payload) VALUES(?,?)', (job_id,json.dumps(snapshot,ensure_ascii=False)))
                     pending_h3_jobs[first_item.id] = job_id
             rows = connection.execute(
                 """
@@ -5836,7 +6162,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                     name=item.name,
                     prompt=item.referencePrompt,
                     aspectRatio=asset_aspect_ratio(
-                        library.standard.visualStandard, item.kind, item.name
+                        library.standard.visualStandard, item.kind, item.name, item.visualAnchor
                     ),
                     existingVersionCount=len(item.referenceImages),
                 )
@@ -5872,6 +6198,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def queue_asset_batch_plan(
         project_id: str, background_tasks: BackgroundTasks
     ) -> list[ProjectTaskOut]:
+        require_valid_published_scope(project_id)
+        with connect(database_path) as automation_connection:
+            assert_asset_automation_idle(automation_connection, project_id)
         settings, _ = image_model_credentials()
         with connect(database_path) as connection:
             asset_row = connection.execute(
@@ -5985,8 +6314,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """,
                 (project_id,),
             ).fetchall()
+            holds={row['batch_id']:row['reason'] for row in connection.execute('SELECT batch_id,reason FROM video_batch_holds WHERE project_id=?',(project_id,))}
         jobs = [row_to_generation_task(row) for row in job_rows]
-        video_jobs = [row_to_video_generation_task(row) for row in video_rows]
+        video_jobs = [row_to_video_generation_task(row).model_copy(update={'holdReason':holds.get(row['batch_id'],'')}) for row in video_rows]
         job_ids = {task.id for task in jobs}
         legacy = [
             task
@@ -6028,8 +6358,15 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             row = image_row or video_row
             if row is None:
                 raise HTTPException(status_code=404, detail="生成任务不存在")
+            if video_row is not None:require_video_batch_unheld(connection,project_id,video_row['batch_id'])
             if row["status"] != "failed":
                 raise HTTPException(status_code=409, detail="只有失败任务可以重新生成")
+            if video_row is not None and video_row['backend'] == 'comfyui':
+                snapshot = connection.execute('SELECT status FROM video_prompt_snapshots WHERE job_id=?', (task_id,)).fetchone()
+                if snapshot and snapshot['status'] == 'pending':
+                    # Check before changing any saved task. An unavailable channel
+                    # must not turn one clear error into 73 paused rows again.
+                    require_text_channel_available(refresh=True)
             if image_row is not None:
                 connection.execute(
                     """
@@ -6093,6 +6430,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """
                 SELECT * FROM video_generation_jobs
                 WHERE project_id = ? AND status IN ('queued', 'interrupted')
+                  AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
                   AND (backend != 'comfyui' OR NOT EXISTS (
                     SELECT 1 FROM video_generation_jobs failed
                     WHERE failed.batch_id = video_generation_jobs.batch_id
@@ -6117,6 +6455,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 UPDATE video_generation_jobs
                 SET status = 'queued', error = '', updated_at = ?
                 WHERE project_id = ? AND status = 'interrupted'
+                  AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
                   AND (backend != 'comfyui' OR NOT EXISTS (
                     SELECT 1 FROM video_generation_jobs failed
                     WHERE failed.batch_id = video_generation_jobs.batch_id
@@ -6137,6 +6476,7 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 """
                 SELECT * FROM video_generation_jobs
                 WHERE project_id = ? AND status = 'queued'
+                  AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
                 ORDER BY created_at, id
                 """,
                 (project_id,),
@@ -6211,6 +6551,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
             raise HTTPException(status_code=404, detail="本地参考图文件不存在")
         return FileResponse(candidates[0])
 
+    finish_automatic_exports = register_local_exports(application,database_path,resolved_data_dir,connect,utc_now)
+
     @application.get("/api/projects/{project_id}/videos/{task_id}/content")
     def get_generated_video(project_id: str, task_id: str) -> FileResponse:
         try:
@@ -6243,6 +6585,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         "/api/projects/{project_id}/assets/extract", response_model=AssetLibraryOut
     )
     def extract_asset_library(project_id: str) -> AssetLibraryOut:
+        with connect(database_path) as automation_connection:
+            assert_asset_automation_idle(automation_connection, project_id)
         with connect(database_path) as connection:
             screenplay_row = connection.execute(
                 "SELECT * FROM project_screenplays WHERE project_id = ?", (project_id,)
@@ -6322,6 +6666,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def enrich_asset_library(
         project_id: str, standard: AssetStandardSettings
     ) -> AssetCardEnrichmentOut:
+        require_valid_published_scope(project_id)
+        with connect(database_path) as automation_connection:
+            assert_asset_automation_idle(automation_connection, project_id)
         with connect(database_path) as connection:
             project_row = connection.execute(
                 "SELECT name FROM projects WHERE id = ?", (project_id,)
@@ -6451,6 +6798,8 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
     def save_asset_library(
         project_id: str, payload: AssetLibraryPayload
     ) -> AssetLibraryOut:
+        with connect(database_path) as automation_connection:
+            assert_asset_automation_idle(automation_connection, project_id)
         try:
             validate_asset_library(payload)
         except ValueError as error:
@@ -6602,6 +6951,9 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
         asset_id: str,
         request: AssetImageGenerateRequest | None = None,
     ) -> AssetLibraryOut:
+        require_valid_published_scope(project_id)
+        with connect(database_path) as automation_connection:
+            assert_asset_automation_idle(automation_connection, project_id)
         try:
             UUID(project_id)
             UUID(asset_id)
@@ -6647,21 +6999,28 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 detail="单人角色只生成一张初始资产卡，后续必须从身份母版生成剧情状态图",
             )
         if generation_request.mode == "state":
-            if asset.kind != "character" or is_collective_character(
-                asset.kind, asset.name
-            ):
-                raise HTTPException(status_code=409, detail="剧情状态图只适用于单人角色")
+            if is_collective_character(asset.kind, asset.name):
+                raise HTTPException(status_code=409, detail="群体状态请建立独立群像资产")
             base_prompt = state_image_prompt(asset, generation_request)
         else:
             base_prompt = asset.referencePrompt
 
         settings, api_key = image_model_credentials()
         aspect_ratio = asset_aspect_ratio(
-            library.standard.visualStandard, asset.kind, asset.name
+            library.standard.visualStandard, asset.kind, asset.name, asset.visualAnchor
         )
         request_prompt, reference_params, identity_reference_id = (
             generation_request_for_asset(project_id, asset, base_prompt)
         )
+        if generation_request.mode == "state" and asset.kind != "character":
+            reference_path = asset_reference_file_path(project_id, asset.id, asset.primaryReferenceImageId or "")
+            if reference_path is None:
+                raise HTTPException(409, "请先生成并选择当前场景或道具的基准图片")
+            image_bytes = reference_path.read_bytes()
+            if len(image_bytes) > 10 * 1024 * 1024:
+                raise HTTPException(409, "基准图片超过10MB，请先调整图片")
+            mime = "image/png" if reference_path.suffix.lower() == ".png" else "image/webp" if reference_path.suffix.lower() == ".webp" else "image/jpeg"
+            reference_params["images"] = [f"data:{mime};base64,{base64.b64encode(image_bytes).decode('ascii')}"]
         api_root = settings.baseUrl if settings.baseUrl.endswith("/v1") else f"{settings.baseUrl}/v1"
         headers = {"Authorization": f"Bearer {api_key}"}
         task_id = ""
@@ -6854,6 +7213,23 @@ Chinese screenplay table, Markdown headings, or the SKILL text itself.
                 "SELECT * FROM project_assets WHERE project_id = ?", (project_id,)
             ).fetchone()
         return row_to_asset_library(saved)
+
+    register_asset_recast(application,database_path,connect,library_type=AssetLibraryPayload,
+        credentials=image_model_credentials,signature=asset_standard_signature,aspect_ratio=asset_aspect_ratio,
+        is_collective=is_collective_character,process_batch=process_generation_batch,row_to_task=row_to_generation_task,
+        now=utc_now,write_lock=asset_library_write_lock,require_scope=require_valid_published_scope)
+    register_asset_automation_routes(application, database_path, connect,
+        library_type=AssetLibraryPayload, card_result_type=AssetCardBatchResult,
+        text_credentials=text_model_credentials, image_credentials=image_model_credentials,
+        transport=model_transport, standard_signature=asset_standard_signature,
+        aspect_ratio=asset_aspect_ratio, is_collective=is_collective_character,
+        process_batch=process_generation_batch, write_lock=asset_library_write_lock,
+        plan_type=AssetBatchPlanPayload, plan_item_type=AssetBatchPlanItem)
+
+    register_longform_routes(application, database_path, connect, text_model_credentials,
+                             model_transport, ScreenplayEpisode, ScreenplayPayload,
+                             normalize_screenplay_timing, apply_screenplay_quality_checks,
+                             validate_screenplay_structure, AssetLibraryPayload, AssetItem, asset_library_write_lock)
 
     resolved_static_dir = static_dir
     if resolved_static_dir is None:

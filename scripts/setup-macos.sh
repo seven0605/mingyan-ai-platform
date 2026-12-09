@@ -15,9 +15,11 @@ cd "$project_dir"
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install -r server/requirements.txt
 if [[ -n "$pnpm_bin" ]]; then
-  "$pnpm_bin" install
+  "$pnpm_bin" install --frozen-lockfile
+  "$pnpm_bin" build
 else
-  "$corepack_bin" pnpm install
+  "$corepack_bin" pnpm install --frozen-lockfile
+  "$corepack_bin" pnpm build
 fi
 
 echo "依赖安装完成。双击“启动明琰AI平台.command”即可运行。"

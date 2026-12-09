@@ -15,17 +15,6 @@
       "title": "保存视频"
     }
   },
-  "115": {
-    "inputs": {
-      "aspect_ratio": "16:9 (Widescreen)",
-      "megapixels": 0.98,
-      "multiple": 32
-    },
-    "class_type": "ResolutionSelector",
-    "_meta": {
-      "title": "Resolution Selector (Size)"
-    }
-  },
   "119": {
     "inputs": {
       "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
@@ -188,11 +177,11 @@
         0
       ],
       "width": [
-        "115",
-        0
+        "project_frame_width_aligned",
+        1
       ],
       "height": [
-        "115",
+        "project_frame_height_aligned",
         1
       ],
       "length": [
@@ -272,7 +261,7 @@
     },
     "class_type": "LoadImage",
     "_meta": {
-      "title": "LoadImage (Picture 1 — pilot)"
+      "title": "参考图1"
     }
   },
   "150": {
@@ -281,7 +270,7 @@
     },
     "class_type": "LoadImage",
     "_meta": {
-      "title": "LoadImage (Picture 2 — station)"
+      "title": "参考图2"
     }
   },
   "152": {
@@ -343,6 +332,46 @@
     "class_type": "LoadImage",
     "_meta": {
       "title": "LoadImage (Picture 4)"
+    }
+  },
+  "project_frame_width": {
+    "class_type": "PrimitiveFloat",
+    "inputs": {
+      "value": "{{width}}"
+    }
+  },
+  "project_frame_height": {
+    "class_type": "PrimitiveFloat",
+    "inputs": {
+      "value": "{{height}}"
+    }
+  },
+  "project_frame_width_aligned": {
+    "class_type": "ComfyMathExpression",
+    "inputs": {
+      "expression": "max(32, round(a / max(a, b) * 1344 / 32) * 32)",
+      "values.a": [
+        "project_frame_width",
+        0
+      ],
+      "values.b": [
+        "project_frame_height",
+        0
+      ]
+    }
+  },
+  "project_frame_height_aligned": {
+    "class_type": "ComfyMathExpression",
+    "inputs": {
+      "expression": "max(32, round(b / max(a, b) * 1344 / 32) * 32)",
+      "values.a": [
+        "project_frame_width",
+        0
+      ],
+      "values.b": [
+        "project_frame_height",
+        0
+      ]
     }
   }
 }
