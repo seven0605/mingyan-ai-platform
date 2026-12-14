@@ -201,6 +201,7 @@ def previous_episode_context(entry):
 
 
 class Setup(BaseModel):
+    sourceKind: Literal["novel","script"] = "novel"
     generationMode: Literal["detailed", "direct"] = "detailed"
     episodeCount: int = Field(default=100, ge=1, le=300)
     targetSeconds: Literal[60, 90, 120, 180] = 120
@@ -481,6 +482,9 @@ def register_longform_routes(application, database_path, connect, credentials, t
                 data = decode_chat_response(retained, episode_list=bool(scope.get('direct')))
             elif cached is None:
                 with httpx.Client(transport=transport, timeout=180, follow_redirects=True) as client:
+                    if scope and scope.get('projectId'):
+                        from server.happywan import meter
+                        meter(connect, database_path, scope['projectId'], 'text')
                     response = client.post(url, headers={"Authorization": f"Bearer {api_key}"},
                                            json={"model": settings.model, "messages": messages,
                                                  "temperature": 0.2, "max_tokens": 12000})
@@ -1235,3 +1239,5 @@ def register_longform_routes(application, database_path, connect, credentials, t
             return view(state, source, connection)
 
     register_batch_asset_routes(application,database_path,connect,current,persist,view,stamp,Revision,asset_library_type,asset_item_type,asset_lock)
+
+    return setup_longform, advance, publish

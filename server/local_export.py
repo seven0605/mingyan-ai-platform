@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from server.video_continuation import reused_jobs
+from server import film_cut
 
 
 class ExportRequest(BaseModel):
@@ -23,6 +25,9 @@ class ExportRequest(BaseModel):
 
 
 def initialize_local_exports(connection):
+    connection.execute("""CREATE TABLE IF NOT EXISTS film_cut_sources (
+        project_id TEXT NOT NULL, batch_id TEXT PRIMARY KEY, clips TEXT NOT NULL, created_at TEXT NOT NULL,
+        FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE)""")
     connection.execute('''CREATE TABLE IF NOT EXISTS local_video_exports (
         id TEXT PRIMARY KEY, project_id TEXT NOT NULL, batch_id TEXT NOT NULL,
         fingerprint TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL,
@@ -87,13 +92,13 @@ def run_ffmpeg(args, timeout=300):
         raise RuntimeError('本地视频处理失败，请检查片段是否损坏或磁盘空间不足。')
 
 
-def render_clips(paths, work, progress):
+def render_clips(paths, work, progress, size=None):
     """Normalize streams before concat; pad only absent/short audio, never stretch speech."""
     metadata=[]
     for index,path in enumerate(paths):
         try:metadata.append(inspect_clip(path))
         except Exception as error:raise RuntimeError(f'第{index+1}条本地视频无法读取，请先检查该片段能否播放。') from error
-    width,height=metadata[0]['size'];width-=width%2;height-=height%2
+    width,height=size or metadata[0]['size'];width-=width%2;height-=height%2
     durations=[]
     ffmpeg=imageio_ffmpeg.get_ffmpeg_exe()
     for index,(path,meta) in enumerate(zip(paths,metadata)):
@@ -126,6 +131,56 @@ def render_clips(paths, work, progress):
     return output,dict(durationSeconds=result['duration'],width=width,height=height,fps=24)
 
 
+def render_episodes(paths, work, payload, destination_for, progress):
+    """Normalize once per episode. A checkpoint is usable only with the original clips."""
+    groups = {}
+    for clip, path in zip(payload["clips"], paths):
+        episode = clip_groups(clip["planItemId"])[0][0]
+        groups.setdefault(episode, []).append(path)
+    if len(groups) == 1:
+        return render_clips(paths, work, progress)
+    size = inspect_clip(paths[0])["size"]
+    saved = {item["episodeNumber"]: item for item in payload.get("episodes", [])}
+    episodes = payload["episodes"] = []
+    offset = 0
+    lines = []
+    for index, (number, inputs) in enumerate(groups.items()):
+        item = saved.get(number)
+        if item:
+            path = destination_for(item["fileId"])
+            if not path.is_file() or file_hash(path) != item["sha256"]:
+                item = None
+        if not item:
+            with tempfile.TemporaryDirectory(dir=work) as folder:
+                def report(done, step, stage):
+                    progress(offset+done, offset+done, f"第 {number} 集 · {stage}")
+                result, info = render_clips(inputs, Path(folder), report, size)
+                identifier = str(uuid4())
+                path = destination_for(identifier)
+                result.replace(path)
+                item = dict(episodeNumber=number, fileId=identifier, clipCount=len(inputs),
+                            sha256=file_hash(path), **info)
+        episodes.append(item)
+        offset += len(inputs)
+        progress(offset, offset, f"已完成 {index+1}/{len(groups)} 集")
+        os.link(path, work/f"{index}.mp4")
+        lines.append(f"file '{index}.mp4'\nduration {item['durationSeconds']}\n")
+    progress(offset, offset, "正在合并分集")
+    manifest = work/"episodes.txt"
+    manifest.write_text("".join(lines), encoding="utf-8")
+    output = work/"assembled.mp4"
+    expected = sum(item["durationSeconds"] for item in episodes)
+    run_ffmpeg(["-f","concat","-safe","1","-i",str(manifest),"-c","copy",
+                "-movflags","+faststart",str(output)], timeout=max(120, expected*5))
+    progress(offset, offset+1, "正在校验整批音视频")
+    info = inspect_clip(output)
+    if abs(info["duration"]-expected) > max(.3, len(episodes)*.02):
+        raise RuntimeError("整批时长不符，未发布成片。")
+    run_ffmpeg(["-v","error","-xerror","-i",str(output),"-map","0:v:0","-map","0:a:0",
+                "-f","null","-"], timeout=max(120, expected*10))
+    return output, dict(durationSeconds=info["duration"], width=info["size"][0], height=info["size"][1], fps=24)
+
+
 def register_local_exports(app,database_path,data_dir,connect,stamp):
     render_lock=threading.Lock()
     automatic_lock=threading.Lock()
@@ -147,12 +202,15 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
 
     def batch_info(connection,project_id,batch_id,with_hash=False):
         rows=connection.execute('SELECT * FROM video_generation_jobs WHERE project_id=? AND batch_id=?',(project_id,batch_id)).fetchall()
-        if not rows:raise HTTPException(404,'本项目视频批次不存在')
+        if not rows and not connection.execute(
+                'SELECT 1 FROM film_cut_sources WHERE project_id=? AND batch_id=?',(project_id,batch_id)).fetchone():
+            raise HTTPException(404,'本项目视频批次不存在')
         own_count=len(rows)
         reasons=[];ordered=[];clips=[];seen=set()
         reused=[]
         try:
             reused,_=reused_jobs(connection,project_id,batch_id,data_dir,check_hash=with_hash)
+            reused += film_cut.load(connection,data_dir,project_id,batch_id,with_hash)
             rows=[*reused,*rows]
         except (HTTPException,OSError) as error:
             reasons.append(str(error.detail) if isinstance(error,HTTPException) else '沿用素材无法读取')
@@ -183,7 +241,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                                                 (project_id,batch_id)).fetchone()
                      and not connection.execute('SELECT 1 FROM local_video_exports WHERE project_id=? AND batch_id=?',
                                                 (project_id,batch_id)).fetchone())
-        return dict(batchId=batch_id,createdAt=min(row['created_at'] for row in rows),
+        return dict(batchId=batch_id,createdAt=min((row['created_at'] for row in rows),default=''),
                     clipCount=len(rows),completedCount=completed,ready=not reasons,
                     reusedClipCount=len(reused),newClipCount=own_count,
                     reasons=list(dict.fromkeys(reasons)),clips=clips,
@@ -192,12 +250,18 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
 
     def public(row):
         payload=json.loads(row['payload'])
+        available = row['status']=='completed' and media_path(row['project_id'],'exports',row['id']).is_file()
         return dict(id=row['id'],projectId=row['project_id'],batchId=row['batch_id'],status=row['status'],
                     createdAt=row['created_at'],updatedAt=row['updated_at'],
                     stage=payload['stage'],completedClips=payload.get('completedClips',0),clipCount=len(payload['clips']),
                     completedSteps=payload.get('completedSteps',0),stepCount=len(payload['clips'])+2,
                     error=payload.get('error',''),result=payload.get('result'),retryOf=payload.get('retryOf'),
-                    downloadUrl=f"/api/projects/{row['project_id']}/exports/{row['id']}/content" if row['status']=='completed' else None)
+                    episodes=[dict(episodeNumber=item["episodeNumber"], clipCount=item["clipCount"],
+                              durationSeconds=item["durationSeconds"],
+                              downloadUrl=f"/api/projects/{row['project_id']}/exports/{row['id']}/episodes/{item['episodeNumber']}/content")
+                              for item in payload.get("episodes", []) if row["status"]=="completed"
+                              and media_path(row["project_id"],"exports",item["fileId"]).is_file()],
+                    downloadUrl=f"/api/projects/{row['project_id']}/exports/{row['id']}/content" if available else None)
 
     def run(export_id,project_id):
         with render_lock:
@@ -221,14 +285,20 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                 with connect(database_path) as connection:
                     info=batch_info(connection,project_id,row['batch_id'],with_hash=True)
                     if not info['ready']:raise RuntimeError('；'.join(info['reasons']))
+                    if info["clips"] != payload["clips"]:
+                        raise RuntimeError("原批次已改变，停止恢复。")
                 destination=media_path(project_id,'exports',export_id)
                 destination.parent.mkdir(parents=True,exist_ok=True)
                 work=Path(tempfile.mkdtemp(prefix='work-',dir=destination.parent))
-                output,result=render_clips(paths,work,lambda done,step,stage:update('running',stage,done,completedSteps=step))
+                output,result=render_episodes(paths,work,payload,
+                    lambda identifier:media_path(project_id,"exports",identifier),
+                    lambda done,step,stage:update('running',stage,done,completedSteps=step))
                 unchanged()
                 with connect(database_path) as connection:
                     final_info=batch_info(connection,project_id,row['batch_id'],with_hash=True)
                     if not final_info['ready']:raise RuntimeError('；'.join(final_info['reasons']))
+                    if final_info["clips"] != payload["clips"]:
+                        raise RuntimeError("批次镜头已改变，未发布成片。")
                 output.replace(destination)
                 update('completed','导出完成',len(paths),completedSteps=len(paths)+2,result={**result,'sha256':file_hash(destination)},error='')
             except Exception as error:
@@ -242,10 +312,17 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             connection.execute('BEGIN IMMEDIATE');require_project(connection,project_id)
             info=batch_info(connection,project_id,batch_id,with_hash=True)
             if not info['ready']:raise HTTPException(409,'；'.join(info['reasons']))
-            fingerprint=hashlib.sha256(json.dumps(dict(version='mp4-normalize-v1',clips=info['clips']),sort_keys=True).encode()).hexdigest()
+            multi=len({clip_groups(c['planItemId'])[0][0] for c in info['clips']})>1
+            version='mp4-episodes-v2' if multi else 'mp4-normalize-v1'
+            fingerprint=hashlib.sha256(json.dumps(dict(version=version,clips=info['clips']),sort_keys=True).encode()).hexdigest()
             for row in connection.execute("SELECT * FROM local_video_exports WHERE project_id=? AND fingerprint=? AND status IN ('queued','running','completed') ORDER BY created_at DESC",(project_id,fingerprint)):
                 if row['status']!='completed' or media_path(project_id,'exports',row['id']).is_file():return public(row)
-            export_id=str(uuid4());now=stamp();payload=dict(clips=info['clips'],stage='等待本地导出',completedClips=0,error='',retryOf=retry_of)
+            export_id=str(uuid4());now=stamp();payload=dict(clips=info['clips'],stage='等待本地导出',completedClips=0,error='',retryOf=retry_of,
+                                      autoResume=bool(info['autoExportRequested'] and not retry_of), resumeCount=0)
+            if retry_of:
+                old=connection.execute("SELECT payload FROM local_video_exports WHERE project_id=? AND id=? AND fingerprint=?",
+                                       (project_id,retry_of,fingerprint)).fetchone()
+                if old:payload['episodes']=json.loads(old[0]).get('episodes',[])
             connection.execute("UPDATE video_auto_exports SET error='' WHERE project_id=? AND batch_id=?",(project_id,batch_id))
             connection.execute('INSERT INTO local_video_exports VALUES(?,?,?,?,?,?,?,?)',
                                (export_id,project_id,batch_id,fingerprint,'queued',json.dumps(payload,ensure_ascii=False),now,now))
@@ -255,13 +332,23 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
         return public(row)
 
     def finish_automatic(batch_id=None):
-        """Run locally after generation, also recover the pre-export crash window.
-
-        Any existing export, including failure/interruption, consumes automatic
-        dispatch. Recovery of those records stays an explicit free local retry.
-        No credentials, model request, or unfinished video recovery occurs here.
-        """
+        """Only opted-in interrupted exports resume once. Failed exports require explicit retry."""
         with automatic_lock:
+            if batch_id is None:
+                with connect(database_path) as db:
+                    interrupted=db.execute("""SELECT e.id,e.project_id,e.payload FROM local_video_exports e
+                        JOIN video_auto_exports a ON a.project_id=e.project_id AND a.batch_id=e.batch_id
+                        WHERE e.status='interrupted' AND json_extract(e.payload,'$.autoResume')=1
+                        AND json_extract(e.payload,'$.resumeCount')=0
+                        AND NOT EXISTS(SELECT 1 FROM video_batch_holds h WHERE h.batch_id=e.batch_id)
+                        AND NOT EXISTS(SELECT 1 FROM local_video_exports n WHERE n.batch_id=e.batch_id
+                                       AND n.project_id=e.project_id AND n.rowid>e.rowid)""").fetchall()
+                for row in interrupted:
+                    with connect(database_path) as db:
+                        claimed=db.execute("""UPDATE local_video_exports SET status='queued',
+                            payload=json_set(payload,'$.resumeCount',1,'$.error','')
+                            WHERE id=? AND status='interrupted'""",(row['id'],)).rowcount
+                    if claimed:run(row['id'],row['project_id'])
             with connect(database_path) as connection:
                 intents=connection.execute('SELECT * FROM video_auto_exports'+(' WHERE batch_id=?' if batch_id else ''),
                                            (batch_id,) if batch_id else ()).fetchall()
@@ -293,7 +380,10 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
     def batches(project_id:str):
         with connect(database_path) as connection:
             require_project(connection,project_id)
-            ids=connection.execute('SELECT batch_id FROM video_generation_jobs WHERE project_id=? GROUP BY batch_id ORDER BY MAX(created_at) DESC',(project_id,)).fetchall()
+            ids=connection.execute("""SELECT batch_id FROM (
+                SELECT batch_id,created_at FROM video_generation_jobs WHERE project_id=?
+                UNION ALL SELECT batch_id,created_at FROM film_cut_sources WHERE project_id=?)
+                GROUP BY batch_id ORDER BY MAX(created_at) DESC""",(project_id,project_id)).fetchall()
             return [batch_info(connection,project_id,row['batch_id']) for row in ids]
 
     @app.get('/api/projects/{project_id}/exports')
@@ -315,6 +405,20 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             if row['status'] not in ('failed','interrupted'):raise HTTPException(409,'此导出无需重试')
         return enqueue(project_id,row['batch_id'],background,export_id)
 
+    @app.get('/api/projects/{project_id}/exports/{export_id}/episodes/{episode}/content')
+    def episode_content(project_id:str,export_id:str,episode:int,download:bool=False):
+        with connect(database_path) as db:
+            row=db.execute("""SELECT payload FROM local_video_exports
+                WHERE project_id=? AND id=? AND status='completed'""", (project_id,export_id)).fetchone()
+        if row:
+            for item in json.loads(row[0]).get("episodes", []):
+                if item["episodeNumber"]!=episode:continue
+                path=media_path(project_id,"exports",item["fileId"])
+                if path.is_file():
+                    return FileResponse(path,media_type="video/mp4",
+                        filename=f"mingyan-{export_id}-E{episode:03}.mp4" if download else None)
+        raise HTTPException(404,"本项目分集成片不存在")
+
     @app.get('/api/projects/{project_id}/exports/{export_id}/content')
     def content(project_id:str,export_id:str,download:bool=False):
         with connect(database_path) as connection:
@@ -324,4 +428,4 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
         if not path.is_file():raise HTTPException(404,'本地成片文件缺失，可重新导出')
         return FileResponse(path,media_type='video/mp4',filename=f'mingyan-{export_id}.mp4' if download else None)
 
-    return finish_automatic
+    return finish_automatic, enqueue

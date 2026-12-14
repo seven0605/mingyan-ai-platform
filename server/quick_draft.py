@@ -49,6 +49,8 @@ def direct_messages(source, state, ranges):
     )
     base = SYSTEM_PROMPT.replace('只生成当前指定的一集，集号和目标时长必须与用户配置一致。',
         '仅生成assignments列明的剧集，集号和目标时长必须与用户配置一致。')
+    if state['settings'].get('sourceKind') == 'script':
+        base = '输入是现成剧本。只整理为约定结构、补齐镜头所需的场次和时长。不得改写剧情、说话人或对白，必须保留原有的分场和事件顺序。冲突时优先保留原剧本。' + base
     return [{'role': 'system', 'content': base + instructions},
             {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
 

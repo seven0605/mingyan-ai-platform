@@ -21,7 +21,7 @@ import {
   getVideoProductionPlan,
   getProjectTasks,
   retryProjectTask,
-  queueVideoProductionPlan,
+  previewApi, queueVideoProductionPlan,
   startAssetTunnel,
   stopAssetTunnel,
 } from "../lib/api";
@@ -204,7 +204,21 @@ export function VideoWorkspace({
   const readyItems = plan?.items.filter((item) => item.ready) ?? [];
   const isComfyVideo = activeVideoBackend === "comfyui";
   const blockedCount = (plan?.items.length ?? 0) - readyItems.length;
-  const requestCount = countVideoRequests(
+  const [quote, setQuote] = useState<Awaited<ReturnType<typeof previewApi>>>(null);
+  const [quoteError, setQuoteError] = useState("");
+  useEffect(() => {
+    let valid=true;
+    setQuote(null); setQuoteError("");
+    if (projectId && !isComfyVideo && selectedIds.length) {
+      void previewApi(projectId,selectedIds,referenceImageIds).then(value=>{if(valid)setQuote(value);})
+        .catch(e=>{if(valid)setQuoteError(e.message);});
+    }
+    return ()=>{valid=false;};
+  },[projectId,isComfyVideo,selectedIds,referenceImageIds,plan]);
+  const price = quote ? quote.clips.reduce((n,c)=>n+c.priceFen,0)/100 : 0;
+  const quoteSummary = quote ? `${quote.template} · ${quote.clips.length} 条 · 共 ${quote.clips.reduce((n,c)=>n+c.seconds,0)} 秒 · 预计 ¥${price.toFixed(2)}（按账号实际费率结算）` : "";
+  const activeClip = quote?.clips.find(c=>c.ids.includes(activeId ?? ""));
+  const requestCount = quote?.clips.length ?? countVideoRequests(
     plan?.items ?? [],
     selectedIds,
     activeVideoBackend,
@@ -218,7 +232,7 @@ export function VideoWorkspace({
     : isComfyVideo ? h3SelectionIssue(plan?.items ?? [], selectedIds) : null);
   const sequenceLabel = h3SequenceLabel(plan?.items ?? [], selectedIds);
   const testItems = [...(plan?.items ?? [])].filter((item) => plan?.batchItemIds.includes(item.id))
-    .sort((a,b) => a.episodeNumber-b.episodeNumber || a.groupIndex-b.groupIndex).slice(0,2);
+    .sort((a,b) => a.episodeNumber-b.episodeNumber || a.groupIndex-b.groupIndex).slice(0,isComfyVideo ? 2 : 1);
   const testSeconds = testItems.reduce((sum,item) => sum+item.durationSeconds,0);
   const testIssue = plan?.batchIssue || testItems.some((item) => !item.ready || item.assetReferences.some((ref) => ref.requiresStateSelection && !referenceImageIds[item.id]?.[ref.assetId]));
   const planReady = Boolean(
@@ -395,7 +409,7 @@ export function VideoWorkspace({
             <div>
               <h2>{heldBatch ? "按完整角色参考重新制作本批" : manualSelection ? "生成所选视频" : "一键生成本批视频"}</h2>
               <p>{heldBatch ? "旧片和旧队列保留；重新从本批首组生成，不沿用人物错误的旧终帧。" : `${sequenceLabel}。自动沿用主图、保存生产资料、排队生成，无需逐集确认。`}</p>
-              <p>{isComfyVideo ? "会消耗文本额度和云机算力，并上传本批参考图。按分镜实际时长，按顺序生成；同场景自动接续终帧，失败时暂停保留进度。" : `预计 ${requestCount} 条 30 秒视频，按条计费；自动开启并关闭素材通道。`}</p>
+              <p>{isComfyVideo ? "会消耗文本额度和云机算力，并上传本批参考图。按分镜实际时长，按顺序生成；同场景自动接续终帧，失败时暂停保留进度。" : quoteError || quoteSummary || `预计 ${requestCount} 条视频，自动管理素材通道。`}</p>
               <p>全部完成后自动在本机拼接为 MP4，可在“成片导出”查看进度、播放和下载，无需再次确认。原片和原声音轨保留。</p>
               {selectedBlocked.length ? <p role="alert">仅以下问题需要处理：{[...new Set(selectedBlocked.flatMap((item) => item.blockingReasons))].join("；")}</p> : null}
               {selectionIssue ? <p role="alert">{selectionIssue}</p> : null}
@@ -403,7 +417,7 @@ export function VideoWorkspace({
             <button
               className="button primary"
               type="button"
-              disabled={queueing || hasActiveTasks || !selectedIds.length || selectedBlocked.length > 0 || Boolean(selectionIssue) || !videoModelConfigured || (!isComfyVideo && !tunnel?.installed)}
+              disabled={queueing || Boolean(quoteError) || hasActiveTasks || !selectedIds.length || selectedBlocked.length > 0 || Boolean(selectionIssue) || !videoModelConfigured || (!isComfyVideo && !tunnel?.installed)}
               onClick={() => void queueVideos()}
             >
               {queueing ? <LoaderCircle className="spinning" size={18} /> : <Play size={18} />}
@@ -418,9 +432,9 @@ export function VideoWorkspace({
             <summary>可选：先做少量效果测试</summary>
             <div className="video-limited-test">
               <h2>只测试本批开头</h2>
-              <p>最多提交前2组，检查人物、场景和相邻片段连续性。其余镜头不建任务；已暂停的旧队列继续保留。</p>
+              <p>仅测试开头 {testItems.length} 组，检查人物、动作和对白。其余镜头不建任务，已暂停的旧队列继续保留。</p>
               <p>测试片完成后自动本地拼接为审片 MP4，不继续生成其余镜头。</p>
-              <p>{isComfyVideo ? `本次${testItems.length}组，共${testSeconds}秒；消耗文本额度和云机算力，并上传对应参考图。` : `本次仅使用开头${testItems.length}组分镜，视频接口按条计费。`}</p>
+              <p>{isComfyVideo ? `本次${testItems.length}组，共${testSeconds}秒；消耗文本额度和云机算力，并上传对应参考图。` : `本次仅使用开头${testItems.length}组分镜，共${testSeconds}秒，按所选模型计费。`}</p>
               <button className="button secondary" type="button"
                 disabled={queueing || hasActiveTasks || !testItems.length || Boolean(testIssue) || !videoModelConfigured || (!isComfyVideo && !tunnel?.installed)}
                 onClick={() => void queueVideos(testItems.length as 1 | 2)}>
@@ -547,8 +561,8 @@ export function VideoWorkspace({
                   </section>
 
                   <section className="video-prompt-section">
-                    <h3><ListVideo size={16} /> 将要提交的视频提示词</h3>
-                    <pre>{activeItem.prompt}</pre>
+                    <h3><ListVideo size={16} /> {activeClip ? `苏沐 H8 · 本段 ${activeClip.seconds} 秒 · 预计 ¥${(activeClip.priceFen/100).toFixed(2)}` : "分镜基础提示词"}</h3>
+                    <pre>{activeClip?.prompt ?? activeItem.prompt}</pre>
                   </section>
                 </>
               ) : <div className="video-no-selection"><ListVideo size={26} />请选择一个镜头组查看生产资料</div>}
@@ -613,7 +627,7 @@ export function VideoWorkspace({
               <p>{videoModelConfigured
                 ? isComfyVideo
                   ? `${sequenceLabel}，将顺序提交 ${requestCount} 条按实际分镜时长制作的 H3 视频。`
-                  : `已选 ${selectedIds.length} 个分镜组，预计提交 ${requestCount} 条 30 秒视频；素材通道会自动开启并关闭。`
+                  : quoteError || quoteSummary || `已选 ${selectedIds.length} 个分镜组，预计提交 ${requestCount} 条视频。`
                 : "先保存服务商、模型和密钥，并进行不会消耗额度的模型列表测试。"}</p>
             </div>
             <div className="video-next-actions">

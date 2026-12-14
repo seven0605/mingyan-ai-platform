@@ -1,4 +1,6 @@
+import { CreativeCanvas } from "./components/CreativeCanvas";
 import { useEffect, useState } from "react";
+import { FilmStudio } from "./components/FilmStudio";
 import { ApiSettings } from "./components/ApiSettings";
 import { AssetWorkspace } from "./components/AssetWorkspace";
 import { CreateProjectDialog } from "./components/CreateProjectDialog";
@@ -31,6 +33,7 @@ import type {
 } from "./types";
 
 const PAGE_TITLES: Record<Exclude<PageId, "workspace" | "source">, string> = {
+  film: "一键成片", canvas: "无限画布",
   storyboard: "分镜工作台",
   assets: "角色 · 场景 · 物品",
   video: "视频生成",
@@ -45,6 +48,7 @@ const PAGE_TITLES: Record<Exclude<PageId, "workspace" | "source">, string> = {
 
 function pageFromUrl(): PageId {
   const page = window.location.hash.slice(1);
+  if (page === "api-video") return "api";
   return page === "workspace" || page === "source" || Object.hasOwn(PAGE_TITLES, page) ? page as PageId : "workspace";
 }
 
@@ -108,7 +112,7 @@ export default function App() {
     <div className="app-shell">
       <Sidebar activePage={activePage} onNavigate={navigatePage} />
       <div className="app-main">
-        <TopBar onSettings={() => navigatePage("api")} />
+        {activePage !== "canvas" && <TopBar onSettings={() => navigatePage("api")} />}
         {activePage === "workspace" ? (
           <Workspace
             key={currentProject?.id ?? "no-project"}
@@ -119,13 +123,17 @@ export default function App() {
             onCreateProject={() => setCreateDialogOpen(true)}
             onSelectProject={selectProject}
             onUpdateStage={updateStage}
-            onContinueProject={() => navigatePage("source")}
+            onContinueProject={() => navigatePage("film")}
             onOpenApiSettings={() => navigatePage("api")}
             onOpenTasks={() => navigatePage("tasks")}
             textModelConfigured={textModelSettings?.configured ?? false}
             imageModelConfigured={imageModelSettings?.configured ?? false}
             videoModelConfigured={videoBackendSettings?.configured ?? false}
           />
+        ) : activePage === "canvas" ? <CreativeCanvas project={currentProject} projects={projects} /> : activePage === "film" ? (
+          <FilmStudio onVideoChange={setVideoModelSettings} key={currentProject?.id} project={currentProject} projects={projects} select={selectProject}
+            navigate={navigatePage} create={() => setCreateDialogOpen(true)}
+            video={videoBackendSettings?.activeBackend === "api" ? videoModelSettings : null} />
         ) : activePage === "source" ? (
           <SourceEditor
             key={currentProject?.id ?? "no-project"}

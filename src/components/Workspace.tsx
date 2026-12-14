@@ -74,6 +74,7 @@ export function Workspace({
   const [tasks, setTasks] = useState<ProjectTask[]>([]);
   const [tasksLoading, setTasksLoading] = useState(true);
   const [tasksError, setTasksError] = useState(false);
+  const [expanded,setExpanded]=useState(false);
   const latestTask = tasks[0];
   const latestBatch = latestVideoBatch(tasks);
   const statusLabels: Record<ProjectTask["status"], string> = {
@@ -134,7 +135,7 @@ export function Workspace({
           </div>
           <button className="button primary continue-button" type="button" onClick={onContinueProject}>
             <Play size={17} fill="currentColor" />
-            继续创作
+            进入一键成片
           </button>
           <button className="icon-button bordered" type="button" aria-label="更多操作">
             <MoreHorizontal size={19} />
@@ -176,17 +177,17 @@ export function Workspace({
       <section className="recent-section">
         <div className="section-heading-row">
           <h2>最近项目</h2>
-          <button className="text-button" type="button">
-            查看全部 <ChevronRight size={15} />
-          </button>
+          {projects.length>5 && <button className="text-button" type="button" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+            {expanded?"收起":"查看全部"} <ChevronRight size={15} />
+          </button>}
         </div>
         <div className="project-rail">
-          {projects.slice(0, 5).map((project) => (
+          {(expanded?projects:projects.slice(0, 5)).map((project) => (
             <button
               className={project.id === currentProject?.id ? "project-card selected" : "project-card"}
               type="button"
               key={project.id}
-              onClick={() => onSelectProject(project.id)}
+              onClick={() => {onSelectProject(project.id);onContinueProject()}}
             >
               <div className="project-thumbnail">
                 <div className="thumbnail-film" />

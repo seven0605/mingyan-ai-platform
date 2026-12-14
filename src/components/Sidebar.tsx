@@ -1,5 +1,5 @@
 import {
-  Boxes,
+  Workflow, Sparkles, Boxes,
   Clapperboard,
   Cloud,
   Code2,
@@ -25,6 +25,8 @@ interface NavigationItem {
 
 const NAVIGATION: NavigationItem[] = [
   { id: "workspace", label: "创作空间", icon: LayoutDashboard },
+  { id: "film", label: "一键成片", icon: Sparkles },
+  { id: "canvas", label: "无限画布", icon: Workflow },
   { id: "source", label: "原文与剧本", icon: FileText },
   { id: "storyboard", label: "分镜工作台", icon: Clapperboard },
   { id: "assets", label: "角色·场景·物品", icon: Boxes },

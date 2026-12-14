@@ -126,6 +126,8 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
         url=settings.baseUrl+('/chat/completions' if settings.baseUrl.endswith('/v1') else '/v1/chat/completions')
         try:
             with httpx.Client(transport=transport,timeout=180,follow_redirects=True) as client:
+                from server.happywan import meter
+                meter(connect, database_path, pid, 'text')
                 response=client.post(url,headers={'Authorization':f'Bearer {key}','Content-Type':'application/json'},
                     json={'model':settings.model,'messages':messages,'temperature':.15,'max_tokens':8000})
         except httpx.RequestError as error:
@@ -331,3 +333,5 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
             state=load(c,pid)
             if not state:raise HTTPException(404,'当前项目没有一键制作任务')
             state['pauseRequested']=True;store(c,state);return view(c,state)
+
+    return start, status

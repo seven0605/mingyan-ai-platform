@@ -602,3 +602,35 @@ export function startLocalExport(projectId: string, batchId: string) {
 export function retryLocalExport(projectId: string, exportId: string) {
   return request<import("../types").LocalVideoExport>(`/api/projects/${projectId}/exports/${exportId}/retry`, { method: "POST" });
 }
+
+export type FilmProfile = { baseUrl:string; model:string; template:string; minSeconds:number; maxSeconds:number; maxImages:number; perClipFen:number; perSecondFen:number };
+export type FilmState = {options?:{sourceUpdatedAt:string;kind:string;ratio:string;seconds:number;episodes:number;textFen:number;imageFen:number};scriptVersion?:string;assetVersion?:string;boardVersion?:string;status:string;stage:number;message:string;done?:number;total?:number;batchId?:string};
+export const filmCatalog = () => request<{models:FilmProfile[];limitFen:number;reservedFen:number}>("/api/settings/video-catalog");
+export type ProductionStatus = {
+  batchId:string; total:number; done:number; active:number; running:number; queued:number; unsent:number; unsentFen:number;
+  failed:number; interrupted:number; unknown:number; etaSeconds:number|null;
+  estimateFen:number; completedFen:number; retrySeconds:number; message:string;
+};
+export const resumeProduction = (id:string, batch:ProductionStatus) =>
+  request<{resumed:number}>(`/api/projects/${id}/film/production/${batch.batchId}/resume`,{
+    method:"POST",body:JSON.stringify({expectedFen:batch.unsentFen,expectedCount:batch.interrupted})
+  });
+export const getProduction = (id:string) => request<ProductionStatus|null>(`/api/projects/${id}/film/production`);
+export const getFilm = (id:string) => request<FilmState|null>(`/api/projects/${id}/film`);
+export const startFilm = (id:string,options:object) => request<FilmState>(`/api/projects/${id}/film`,{method:"POST",body:JSON.stringify(options)});
+export const previewApi = (id:string,selectedItemIds:string[],referenceImageIds:Record<string,Record<string,string>>) =>
+  request<{clips:{ids:string[];seconds:number;priceFen:number;prompt:string}[];model:string;template:string}|null>(
+    `/api/projects/${id}/video-plan/preview-api`,{method:"POST",body:JSON.stringify({selectedItemIds,referenceImageIds})});
+
+export const getSourceSummary = (id:string) =>
+  request<Pick<SourceDocument,"title"|"charCount"|"updatedAt">|null>(`/api/projects/${id}/source-summary`);
+
+export type FilmCut = {
+  fingerprint:string; model:string; active:boolean; busyElsewhere:boolean; pendingExport:boolean;
+  exportId:string|null; retryBatch:string|null;
+  clips:{ids:string[]; seconds:number; priceFen:number; prompt:string; takeId:string|null}[];
+};
+export const getFilmCut = (id:string) => request<FilmCut>(`/api/projects/${id}/film/cut`);
+export const finishFilm = (id:string,fingerprint:string,acceptCharges:boolean) =>
+  request<{batchId:string;local:boolean;exportId?:string}>(`/api/projects/${id}/film/finish`,{
+    method:"POST",body:JSON.stringify({fingerprint,acceptCharges})});

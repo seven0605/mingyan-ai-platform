@@ -34,6 +34,9 @@ from pydantic import (
     model_validator,
 )
 
+from server import film_cut
+from server import production
+from server import prepared_film
 from server.local_export import initialize_local_exports,interrupt_local_exports,register_local_exports,request_auto_export
 from server.asset_card_generation import build_asset_card_messages
 from server.asset_tunnel import TemporaryAssetTunnel
@@ -45,7 +48,11 @@ from server.screenplay_generation import (
     canonical_source_reference,
 )
 from server.batch_assets import apply_batch_reference_choices
+from server import happywan, canvas_models
 from server.video_submission import initialize_video_submissions, current_batch_scope, submission_fingerprint, find_video_submission
+from server.creative_canvas import CanvasHost
+from server.canvas_mcp import register as register_canvas_mcp
+from server.canvas_media import CanvasMedia
 from server.video_continuation import initialize_video_continuations,latest_continuation,source_context,reused_jobs
 from server.chapters import CHAPTER_HEADING, chapter_index, recognized_chapter_count, require_narrative
 from server.asset_automation import (initialize_asset_automation, interrupt_asset_automation, register_asset_automation_routes, assert_asset_automation_idle)
@@ -196,8 +203,13 @@ class ImageModelSettingsOut(BaseModel):
     updatedAt: str | None
 
 
+MAX_VIDEO_CONCURRENCY = 200
+VIDEO_RECEIPT_WAIT_SECONDS = 5 * 60
+VIDEO_POLL_READ_SECONDS = 40 * 60
+
+
 class VideoModelSettingsUpdate(TextModelSettingsUpdate):
-    concurrency: int = Field(default=3, ge=1, le=8)
+    concurrency: int = Field(default=3, ge=1, le=MAX_VIDEO_CONCURRENCY)
 
 
 class VideoModelSettingsOut(BaseModel):
@@ -418,10 +430,11 @@ class ScreenplayPayload(BaseModel):
     episodeCount: int
     episodes: list[ScreenplayEpisode]
     continuityNotes: list[str]
-    approvalBasis: Literal["human", "ai-assisted"] | None = None
+    approvalBasis: Literal["human", "ai-assisted", "automatic"] | None = None
 
 
 class ScreenplayApprovalRequest(BaseModel):
+    automatic: bool = False
     acceptCurrentDraft: bool = False
     expectedUpdatedAt: str | None = None
 
@@ -484,6 +497,8 @@ class StoryboardGroup(BaseModel):
     negativePrompt: str
     generationParams: str
     videoPrompt: str
+    # Optional, ordered bindings supplied with a finished director script.
+    authoredAssetIds: list[str] | None = None
 
 
 class StoryboardPayload(BaseModel):
@@ -732,6 +747,7 @@ class VideoPlanAssetReference(BaseModel):
 
 
 class VideoProductionPlanItem(BaseModel):
+    authored: bool = False
     id: str
     episodeNumber: int
     episodeTitle: str
@@ -1062,9 +1078,13 @@ def initialize_database(database_path: Path) -> None:
         initialize_longform(connection)
         initialize_asset_automation(connection)
         initialize_video_submissions(connection)
+        happywan.initialize(connection)
+        prepared_film.initialize(connection)
+        canvas_models.initialize(connection)
         initialize_video_continuations(connection)
         initialize_storyboard_revisions(connection)
         initialize_local_exports(connection)
+        production.initialize(connection)
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS model_settings (
@@ -1399,8 +1419,17 @@ def build_video_plan_items(
                     blocking_reasons.append(f'出镜主体“{subject}”未建立对应资产，请先核对主体清单')
             if not target_model:
                 blocking_reasons.append("尚未设置视频模型或工作流，请在API设置中配置当前视频通道；无需重做分镜")
-            for asset in library.items:
-                direct = (asset.name in visible_characters if asset.kind == "character" else
+            bindings = group.authoredAssetIds
+            if bindings is not None:
+                local_assets = {a.id: a for a in library.items}
+                if (not bindings or len(set(bindings)) != len(bindings)
+                        or any(a not in local_assets for a in bindings)):
+                    blocking_reasons.append("导演稿参考资产已变化，请重新核对本项目绑定")
+                ordered_assets = [local_assets[a] for a in bindings if a in local_assets]
+            else:
+                ordered_assets = library.items
+            for asset in ordered_assets:
+                direct = bindings is not None or (asset.name in visible_characters if asset.kind == "character" else
                           bool(asset.name.strip() and asset.name in search_text))
                 contextual = (
                     asset.kind == "scene" and appearance in asset.appearances
@@ -1468,6 +1497,8 @@ def build_video_plan_items(
                             availableImages=available_images,
                         )
                     )
+            if bindings is not None and [ref.assetId for ref in references] != bindings:
+                blocking_reasons.append("导演稿参考图不完整，请核对图片版本")
             if not group.videoPrompt.strip():
                 blocking_reasons.append("视频提示词为空")
             if not references:
@@ -1486,7 +1517,8 @@ def build_video_plan_items(
                     aspectRatio=storyboard.aspectRatio,
                     targetModel=target_model,
                     purpose=group.purpose,
-                    prompt=compile_storyboard_group_prompt(group),
+                    prompt=group.videoPrompt if bindings is not None else compile_storyboard_group_prompt(group),
+                    authored=bindings is not None,
                     assetReferences=references,
                     blockingReasons=blocking_reasons,
                     ready=not blocking_reasons,
@@ -1625,6 +1657,53 @@ def compile_storyboard_group_prompt(group: StoryboardGroup) -> str:
     if group.videoPrompt.strip() and canonical(group.videoPrompt)!=canonical(base):
         entries.insert(-1,f"【模型执行主提示词】{group.videoPrompt}")
     return "\n\n".join(entries)
+
+
+def api_references(items):
+    references_by_id: dict[str, dict[str, object]] = {}
+    for item in items:
+        for reference in item.assetReferences:
+            if reference.identityMasterId:
+                identity_logical_id = (
+                    f"identity:{reference.assetId}:"
+                    f"{reference.identityMasterId}"
+                )
+                identity_reference = references_by_id.setdefault(
+                    identity_logical_id,
+                    {
+                        "logicalId": identity_logical_id,
+                        "assetId": reference.assetId,
+                        "assetKind": reference.kind,
+                        "imageId": reference.identityMasterId,
+                        "name": reference.name,
+                        "role": "identity",
+                        "itemIds": [],
+                    },
+                )
+                identity_item_ids = identity_reference["itemIds"]
+                if (
+                    isinstance(identity_item_ids, list)
+                    and item.id not in identity_item_ids
+                ):
+                    identity_item_ids.append(item.id)
+            logical_id = f"{reference.assetId}:{reference.imageId}"
+            saved_reference = references_by_id.setdefault(
+                logical_id,
+                {
+                    "logicalId": logical_id,
+                    "assetId": reference.assetId,
+                    "assetKind": reference.kind,
+                    "imageId": reference.imageId,
+                    "name": reference.name,
+                    "role": "state",
+                    "itemIds": [],
+                },
+            )
+            item_ids = saved_reference["itemIds"]
+            if isinstance(item_ids, list) and item.id not in item_ids:
+                item_ids.append(item.id)
+    references = list(references_by_id.values())
+    return references
 
 
 def pack_video_plan_items(
@@ -2274,8 +2353,13 @@ def create_app(
     credentials = credential_store or SystemCredentialStore()
     asset_tunnel = asset_tunnel_service or TemporaryAssetTunnel(resolved_data_dir)
     sync_service = CrossDeviceSync(resolved_data_dir, database_path)
+    canvas = CanvasHost()
     batch_guard = threading.Lock()
     video_submission_lock = threading.Lock()
+    # Resumes and manual retries can arrive while a different batch is active.
+    # Serialize API batches so they share one concurrency ceiling and tunnel.
+    api_batch_lock = threading.Lock()
+    video_db_lock = threading.Lock()
     text_availability_cache: dict[tuple, tuple[float, dict]] = {}
     text_availability_lock = threading.Lock()
     active_asset_batches: set[str] = set()
@@ -2287,8 +2371,10 @@ def create_app(
         sync_service.sync_on_startup()
         initialize_database(database_path)
         with connect(database_path) as connection:
+            connection.execute("UPDATE film_runs SET payload=json_set(payload,'$.status','paused','$.message','服务已重启，请检查进度后继续') WHERE json_extract(payload,'$.status')='running'")
             interrupt_asset_automation(connection)
             interrupt_local_exports(connection,utc_now)
+            receipts = production.recover_receipts(connection, utc_now())
             connection.execute(
                 """
                 UPDATE asset_generation_jobs
@@ -2309,14 +2395,27 @@ def create_app(
                 """,
                 (utc_now(),),
             )
+            connection.execute("""UPDATE asset_generation_jobs SET error='图片提交结果未知，请核对服务商记录，已阻止重发'
+                WHERE status='interrupted' AND id IN (SELECT job_id FROM image_submission_guard)""")
+            batches = production.schedule_receipts(connection, receipts)
+
+        def recover():
+            finish_automatic_exports()
+            for bid in batches:
+                try:
+                    process_video_batch(bid)
+                except Exception:
+                    with connect(database_path) as db:
+                        db.execute("""UPDATE video_generation_jobs SET status='interrupted',
+                            error='原任务查询中断，请检查接口设置后恢复' WHERE batch_id=?
+                            AND status IN ('queued','running')""", (bid,))
         try:
-            # Only opted-in, fully downloaded batches are eligible. This never
-            # resumes provider work; old batches have no automatic intent.
-            recovery = threading.Thread(target=finish_automatic_exports,daemon=True)
+            recovery = threading.Thread(target=recover, daemon=True)
             recovery.start()
             yield
         finally:
-            recovery.join()
+            canvas.close()
+            recovery.join(timeout=5)
             sync_service.flush()
             asset_tunnel.stop()
 
@@ -2336,6 +2435,10 @@ def create_app(
         ):
             sync_service.mark_dirty()
         return response
+
+    @application.get("/api/creative-canvas/{edition}")
+    def open_canvas(edition: str):
+        return canvas.open(edition)
 
     @application.get("/api/health")
     def health() -> dict[str, str]:
@@ -2659,6 +2762,19 @@ def create_app(
             raise HTTPException(status_code=409, detail="系统凭据库中没有找到图像 API 密钥")
         return settings, api_key
 
+    @application.get("/api/settings/video-catalog")
+    def video_catalog():
+        with connect(database_path) as db:
+            return dict(**happywan.catalog(resolved_data_dir).model_dump(), reservedFen=happywan.spent(db))
+
+    def video_signature(db, backend):
+        if backend and backend['model'] != 'api':
+            return backend['model']
+        row = db.execute("SELECT base_url,model FROM model_settings WHERE kind='video'").fetchone()
+        if row and happywan.selected(resolved_data_dir, row['base_url'], row['model']):
+            return 'api:h8:' + row['base_url'] + ':' + row['model']
+        return 'api'
+
     def video_model_settings() -> VideoModelSettingsOut:
         with connect(database_path) as connection:
             row = connection.execute(
@@ -2931,10 +3047,18 @@ def create_app(
                 transport=model_transport, timeout=30, follow_redirects=True
             ) as client:
                 if not provider_task_id:
+                    with connect(database_path) as db:
+                        production.guard_image(db, job)
+                    try:
+                        happywan.meter(connect, database_path, job["project_id"], "image")
+                    except Exception:
+                        with connect(database_path) as db:
+                            production.clear_image(db, job_id)
+                        raise
                     submission_pending = True
                     created = client.post(
                         f"{api_root}/media/generate",
-                        headers=headers,
+                        headers=headers, follow_redirects=False,
                         json={
                             "model": job["model"],
                             "prompt": request_prompt,
@@ -2951,16 +3075,19 @@ def create_app(
                     if not created.is_success:
                         # A definite client-side rejection can be retried by the
                         # user. A server failure may have accepted the task.
-                        submission_pending = created.status_code >= 500
+                        submission_pending = not 400 <= created.status_code < 500 or created.status_code in (408,409)
+                        if not submission_pending:
+                            with connect(database_path) as db:
+                                production.clear_image(db, job_id)
                         raise HTTPException(
                             status_code=502,
                             detail=f"图像服务创建任务失败（HTTP {created.status_code}）",
                         )
                     try:
-                        provider_task_id = str(
-                            created.json().get("data", {}).get("task_id", "")
+                        provider_task_id = production.receipt(
+                            (created.json().get("data") or {}).get("task_id", "")
                         )
-                    except (TypeError, ValueError) as error:
+                    except (AttributeError, TypeError, ValueError) as error:
                         raise HTTPException(
                             status_code=502, detail="图像服务返回了无法识别的任务数据"
                         ) from error
@@ -2969,6 +3096,7 @@ def create_app(
                     recoverable = True
                     submission_pending = False
                     with connect(database_path) as connection:
+                        production.clear_image(connection, job_id)
                         connection.execute(
                             """
                             UPDATE asset_generation_jobs
@@ -2992,6 +3120,8 @@ def create_app(
                         )
                     try:
                         status_payload = status_response.json()
+                        if not isinstance(status_payload, dict):
+                            raise ValueError("非对象状态")
                     except ValueError as error:
                         raise HTTPException(
                             status_code=502, detail="图像任务状态无法识别"
@@ -3144,7 +3274,7 @@ def create_app(
                         """
                         SELECT id FROM asset_generation_jobs
                         WHERE batch_id = ? AND status = 'queued'
-                        ORDER BY created_at, id LIMIT ?
+                        ORDER BY created_at, rowid LIMIT ?
                         """,
                         (batch_id, concurrency),
                     ).fetchall()
@@ -3511,7 +3641,9 @@ def create_app(
         files: dict[str, Path] = {}
         for reference in references:
             logical_id = str(reference["logicalId"])
-            if reference.get("role") == "identity":
+            if reference.get("role") == "prepared":
+                image_path = prepared_film.resolve(resolved_data_dir / "generated" / job["project_id"] / "prepared", {"key":logical_id})
+            elif reference.get("role") == "identity":
                 image_path = asset_identity_master_file_path(
                     job["project_id"],
                     str(reference["assetId"]),
@@ -3532,9 +3664,10 @@ def create_app(
         return references, files
 
     def process_video_job(
-        job_id: str, shared_reference_urls: dict[str, str] | None = None
+        job_id: str, shared_reference_urls: dict[str, str] | None = None,
+        api_client: httpx.Client | None = None, batch_credentials=None, reference_gateway=None,
     ) -> None:
-        with connect(database_path) as connection:
+        with video_db_lock, connect(database_path) as connection:
             job = connection.execute(
                 "SELECT * FROM video_generation_jobs WHERE id = ?", (job_id,)
             ).fetchone()
@@ -3547,192 +3680,208 @@ def create_app(
 
         provider_task_id = job["provider_task_id"]
         recoverable = bool(provider_task_id)
+        submission_started = None
         tunnel_started = False
         temporary_path: Path | None = None
         try:
-            settings, api_key = video_model_credentials()
+            settings, api_key = batch_credentials or video_model_credentials()
+            with video_db_lock, connect(database_path) as db:
+                metered = db.execute('SELECT * FROM api_video_requests WHERE job_id=?', (job_id,)).fetchone()
+            if metered:
+                profile = happywan.Profile.model_validate_json(metered['profile'])
+                if profile.baseUrl != settings.baseUrl or profile.model != settings.model:
+                    raise HTTPException(409, '视频 API 设置已变化，请恢复本批原接口及模型后继续')
+                if not provider_task_id and metered['pending']:
+                    raise HTTPException(409, '提交结果未知，已阻止重复扣费，请核对服务商订单')
             api_root = settings.baseUrl.rstrip("/")
             headers = {"Authorization": f"Bearer {api_key}"}
             status_payload: dict = {}
-            with httpx.Client(
-                transport=model_transport,
-                timeout=httpx.Timeout(60, connect=30),
-                follow_redirects=True,
-            ) as client:
-                if not provider_task_id:
-                    references, files = video_job_reference_files(job)
-                    reference_urls = shared_reference_urls
-                    if reference_urls is None:
-                        reference_urls = asset_tunnel.start(job["project_id"], files)
-                        tunnel_started = True
-                        asset_tunnel.verify_urls(reference_urls)
-                    ordered_urls = [
-                        reference_urls[str(reference["logicalId"])]
-                        for reference in references
-                    ]
-                    reference_guide_parts: list[str] = []
-                    for index, reference in enumerate(references, start=1):
-                        item_ids = reference.get("itemIds", [])
-                        scope = f"（用于{'、'.join(item_ids)}）" if item_ids else ""
-                        if reference.get("role") == "identity":
-                            reference_guide_parts.append(
-                                f"图{index}={reference['name']}·身份母版"
-                                "（只锁定脸、骨相、年龄与人物身份，全片唯一）"
-                            )
-                        else:
-                            reference_guide_parts.append(
-                                f"图{index}={reference['name']}·镜头状态{scope}"
-                            )
-                    reference_guide = "；".join(reference_guide_parts)
-                    created = client.post(
-                        f"{api_root}/videos",
-                        headers={**headers, "Content-Type": "application/json"},
-                        json={
-                            "model": job["model"],
-                            "prompt": (
-                                f"【参考图顺序锁定】{reference_guide}。"
-                                "人物身份以身份母版为最高优先级；服装、发型、身体状态与情绪只读取对应镜头状态图；"
-                                "场景以对应场景参考图为准；"
-                                "同名人物跨镜头组必须保持同一身份，仅允许服装、发型、"
-                                "身体状态和情绪变化。\n\n"
-                                f"{job['prompt']}"
-                            ),
-                            "seconds": str(job["seconds"]),
-                            "size": (
-                                "1280x720"
-                                if job["aspect_ratio"] == "16:9"
-                                else "720x1280"
-                            ),
-                            "metadata": {
-                                "__workbench_passthrough": {
-                                    "aspect_ratio": job["aspect_ratio"],
-                                    "resolution": "720p",
-                                },
-                                "__workbench_refs": {
-                                    "reference_image_urls": ordered_urls,
-                                    "reference_video_urls": [],
-                                    "reference_audio_urls": [],
-                                },
+            if api_client is None:
+                raise RuntimeError("视频 API 批次未建立连接")
+            client = api_client
+            if not provider_task_id:
+                references, files = video_job_reference_files(job)
+                reference_urls = shared_reference_urls
+                if reference_urls is None:
+                    reference_urls = asset_tunnel.start(job["project_id"], files)
+                    tunnel_started = True
+                    asset_tunnel.verify_urls(reference_urls)
+                ordered_urls = [
+                    reference_urls[str(reference["logicalId"])]
+                    for reference in references if reference.get("kind") != "audio"
+                ]
+                audio_urls = [reference_urls[str(r["logicalId"])] for r in references if r.get("kind")=="audio"]
+                reference_guide_parts: list[str] = []
+                for index, reference in enumerate(references, start=1):
+                    item_ids = reference.get("itemIds", [])
+                    scope = f"（用于{'、'.join(item_ids)}）" if item_ids else ""
+                    if reference.get("role") == "identity":
+                        reference_guide_parts.append(
+                            f"图{index}={reference['name']}·身份母版"
+                            "（只锁定脸、骨相、年龄与人物身份，全片唯一）"
+                        )
+                    else:
+                        reference_guide_parts.append(
+                            f"图{index}={reference['name']}·镜头状态{scope}"
+                        )
+                reference_guide = "；".join(reference_guide_parts)
+                if metered:
+                    with video_db_lock, connect(database_path) as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        require_video_batch_unheld(db, job["project_id"], job["batch_id"])
+                        production.require_current(db, job["project_id"], job["batch_id"])
+                        if not db.execute("UPDATE api_video_requests SET pending=1 WHERE job_id=? AND pending=0", (job_id,)).rowcount:
+                            raise HTTPException(409, '提交结果未知，请核对服务商订单')
+                    submission_started = time.monotonic()
+                # Some video services fetch the images before returning a task ID.
+                # Keep the batch gateway alive during that wait. Do not replay POST.
+                created = client.post(
+                    f"{api_root}/videos", follow_redirects=False,
+                    timeout=httpx.Timeout(60, read=VIDEO_RECEIPT_WAIT_SECONDS if metered else 60, connect=30, pool=300),
+                    headers={**headers, "Content-Type": "application/json"},
+                    json={
+                        "model": job["model"],
+                        "prompt": job["prompt"] if metered else (
+                            f"【参考图顺序锁定】{reference_guide}。"
+                            "人物身份以身份母版为最高优先级；服装、发型、身体状态与情绪只读取对应镜头状态图；"
+                            "场景以对应场景参考图为准；"
+                            "同名人物跨镜头组必须保持同一身份，仅允许服装、发型、"
+                            "身体状态和情绪变化。\n\n"
+                            f"{job['prompt']}"
+                        ),
+                        "seconds": job["seconds"] if metered else str(job["seconds"]),
+                        "size": (
+                            "1280x720"
+                            if job["aspect_ratio"] == "16:9"
+                            else "720x1280"
+                        ),
+                        "metadata": {
+                            "__workbench_passthrough": {
+                                "aspect_ratio": job["aspect_ratio"],
+                                "resolution": "720p",
+                            },
+                            "__workbench_refs": {
+                                "reference_image_urls": ordered_urls,
+                                "reference_video_urls": [],
+                                "reference_audio_urls": audio_urls,
                             },
                         },
+                    },
+                )
+                if metered and 400 <= created.status_code < 500 and created.status_code not in (408, 409):
+                    with video_db_lock, connect(database_path) as db:
+                        db.execute("UPDATE api_video_requests SET pending=0 WHERE job_id=?", (job_id,))
+                if not created.is_success:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=video_response_detail(
+                            created,
+                            f"视频服务创建任务失败（HTTP {created.status_code}）",
+                        ),
                     )
-                    if not created.is_success:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=video_response_detail(
-                                created,
-                                f"视频服务创建任务失败（HTTP {created.status_code}）",
-                            ),
-                        )
-                    try:
-                        created_payload = created.json()
-                    except ValueError as error:
-                        raise HTTPException(
-                            status_code=502, detail="视频服务返回了无法识别的任务数据"
-                        ) from error
-                    provider_task_id = str(
-                        created_payload.get("id")
-                        or created_payload.get("task_id")
-                        or ""
+                try:
+                    created_payload = created.json()
+                    if not isinstance(created_payload, dict):
+                        raise ValueError("非对象回执")
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=502, detail="视频服务返回了无法识别的任务数据"
+                    ) from error
+                provider_task_id = production.receipt(
+                    created_payload.get("id")
+                    or created_payload.get("task_id")
+                    or ""
+                )
+                if not provider_task_id:
+                    raise HTTPException(status_code=502, detail="视频服务没有返回任务编号")
+                recoverable = True
+                with video_db_lock, connect(database_path) as connection:
+                    connection.execute("UPDATE api_video_requests SET pending=0 WHERE job_id=?", (job_id,))
+                    connection.execute(
+                        """
+                        UPDATE video_generation_jobs
+                        SET provider_task_id = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (provider_task_id, utc_now(), job_id),
                     )
-                    if not provider_task_id:
-                        raise HTTPException(status_code=502, detail="视频服务没有返回任务编号")
-                    recoverable = True
-                    with connect(database_path) as connection:
-                        connection.execute(
-                            """
-                            UPDATE video_generation_jobs
-                            SET provider_task_id = ?, updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (provider_task_id, utc_now(), job_id),
-                        )
 
-                deadline = time.monotonic() + 45 * 60
-                while time.monotonic() < deadline:
+            deadline = time.monotonic() + 45 * 60
+            transient_errors = 0
+            while time.monotonic() < deadline:
+                try:
                     status_response = client.get(
-                        f"{api_root}/videos/{provider_task_id}", headers=headers
+                        f"{api_root}/videos/{provider_task_id}", headers=headers,
+                        timeout=httpx.Timeout(
+                            60, connect=30, pool=300,
+                            read=max(1, min(VIDEO_POLL_READ_SECONDS, deadline - time.monotonic())) if metered else 60,
+                        ),
                     )
-                    if not status_response.is_success:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=video_response_detail(
-                                status_response,
-                                f"视频任务查询失败（HTTP {status_response.status_code}）",
-                            ),
-                        )
-                    try:
-                        status_payload = status_response.json()
-                    except ValueError as error:
-                        raise HTTPException(
-                            status_code=502, detail="视频任务状态无法识别"
-                        ) from error
-                    state = str(
-                        status_payload.get("status")
-                        or status_payload.get("state")
-                        or ""
-                    ).lower()
-                    if state == "completed":
-                        break
-                    if state == "failed":
-                        recoverable = False
-                        failure = status_payload.get("error")
-                        if isinstance(failure, dict):
-                            failure = failure.get("message") or failure.get("code")
-                        raise HTTPException(
-                            status_code=502,
-                            detail=str(
-                                failure
-                                or status_payload.get("fail_reason")
-                                or "视频任务生成失败"
-                            ),
-                        )
-                    time.sleep(5)
-                else:
-                    raise HTTPException(status_code=504, detail="视频任务等待超时，可稍后恢复查询")
+                except httpx.TransportError:
+                    if not metered or transient_errors >= 3:
+                        raise
+                    transient_errors += 1
+                    time.sleep(5 * transient_errors)
+                    continue
+                if metered and status_response.status_code in (408, 429, 500, 502, 503, 504) and transient_errors < 3:
+                    transient_errors += 1
+                    time.sleep(5 * transient_errors)
+                    continue
+                transient_errors = 0
+                if not status_response.is_success:
+                    raise HTTPException(
+                        status_code=502,
+                        detail=video_response_detail(
+                            status_response,
+                            f"视频任务查询失败（HTTP {status_response.status_code}）",
+                        ),
+                    )
+                try:
+                    status_payload = status_response.json()
+                    if not isinstance(status_payload, dict):
+                        raise ValueError("非对象状态")
+                except ValueError as error:
+                    raise HTTPException(
+                        status_code=502, detail="视频任务状态无法识别"
+                    ) from error
+                state = str(
+                    status_payload.get("status")
+                    or status_payload.get("state")
+                    or ""
+                ).lower()
+                if state == "completed":
+                    break
+                if state == "failed":
+                    recoverable = False
+                    failure = status_payload.get("error")
+                    if isinstance(failure, dict):
+                        failure = failure.get("message") or failure.get("code")
+                    raise HTTPException(
+                        status_code=502,
+                        detail=str(
+                            failure
+                            or status_payload.get("fail_reason")
+                            or "视频任务生成失败"
+                        ),
+                    )
+                time.sleep(5)
+            else:
+                raise HTTPException(status_code=504, detail="视频任务等待超时，可稍后恢复查询")
 
-                video_dir = resolved_data_dir / "generated" / job["project_id"] / "videos"
-                video_dir.mkdir(parents=True, exist_ok=True)
-                video_path = video_dir / f"{job_id}.mp4"
-                temporary_path = video_dir / f".{job_id}.tmp"
-                total_bytes = 0
-                with client.stream(
-                    "GET",
-                    f"{api_root}/videos/{provider_task_id}/content",
-                    headers=headers,
-                ) as content_response:
-                    if content_response.status_code not in {200, 206}:
-                        raise HTTPException(
-                            status_code=502,
-                            detail=f"视频生成成功，但下载成品失败（HTTP {content_response.status_code}）",
-                        )
-                    content_type = content_response.headers.get(
-                        "content-type", ""
-                    ).split(";", 1)[0]
-                    if content_type != "video/mp4":
-                        raise HTTPException(
-                            status_code=502, detail="视频服务返回的成品不是 MP4 文件"
-                        )
-                    with temporary_path.open("wb") as output:
-                        for chunk in content_response.iter_bytes(512 * 1024):
-                            if not chunk:
-                                continue
-                            total_bytes += len(chunk)
-                            if total_bytes > 2 * 1024 * 1024 * 1024:
-                                raise HTTPException(
-                                    status_code=502, detail="视频成品超过 2GB 安全限制"
-                                )
-                            output.write(chunk)
-                if total_bytes == 0:
-                    raise HTTPException(status_code=502, detail="视频服务返回了空成品")
-                temporary_path.replace(video_path)
-                temporary_path = None
+            video_dir = resolved_data_dir / "generated" / job["project_id"] / "videos"
+            video_dir.mkdir(parents=True, exist_ok=True)
+            video_path = video_dir / f"{job_id}.mp4"
+            temporary_path = video_dir / f".{job_id}.tmp"
+            production.download(client, f"{api_root}/videos/{provider_task_id}/content",
+                                headers, temporary_path, metered=bool(metered))
+            temporary_path.replace(video_path)
+            temporary_path = None
 
             raw_cost = status_payload.get("cost")
             cost = float(raw_cost) if isinstance(raw_cost, (int, float)) else None
             now = utc_now()
             result_url = f"/api/projects/{job['project_id']}/videos/{job_id}/content"
-            with connect(database_path) as connection:
+            with video_db_lock, connect(database_path) as connection:
                 connection.execute(
                     """
                     UPDATE video_generation_jobs
@@ -3764,8 +3913,27 @@ def create_app(
                     f"{message}（临时素材网关成功命中 "
                     f"{asset_tunnel.served_request_count()} 次）"
                 )
+            uncertain = False
+            if not provider_task_id:
+                with video_db_lock, connect(database_path) as db:
+                    if db.execute("SELECT 1 FROM api_video_requests WHERE job_id=? AND pending=1", (job_id,)).fetchone():
+                        uncertain = True
+                        message = "提交结果未知，已阻止重复扣费，请核对服务商订单"
+            # If the receipt was lost, keep only this batch's existing links alive
+            # for the remainder of the same window. Never submit the request twice.
+            if uncertain and submission_started is not None and shared_reference_urls:
+                until = submission_started + VIDEO_RECEIPT_WAIT_SECONDS
+                if time.monotonic() < until:
+                    with video_db_lock, connect(database_path) as db:
+                        db.execute("UPDATE video_generation_jobs SET error=?,updated_at=? WHERE id=?",
+                                   (f"未收到任务编号，参考图从提交起最多保留 {VIDEO_RECEIPT_WAIT_SECONDS // 60} 分钟，期间不会重复提交", utc_now(), job_id))
+                while (remaining := until - time.monotonic()) > 0:
+                    connection_status = (reference_gateway or asset_tunnel).status()
+                    if not connection_status.running or connection_status.project_id != job["project_id"]:
+                        break
+                    time.sleep(min(10, remaining))
             status = "interrupted" if recoverable else "failed"
-            with connect(database_path) as connection:
+            with video_db_lock, connect(database_path) as connection:
                 connection.execute(
                     """
                     UPDATE video_generation_jobs
@@ -3777,9 +3945,8 @@ def create_app(
         finally:
             if tunnel_started:
                 asset_tunnel.stop()
-            sync_service.mark_dirty()
 
-    def process_video_batch(batch_id: str) -> None:
+    def process_video_batch(batch_id: str, *, gateway=None) -> None:
         with batch_guard:
             if batch_id in active_video_batches:
                 return
@@ -3789,7 +3956,7 @@ def create_app(
                 batch = connection.execute(
                     """
                     SELECT backend, project_id FROM video_generation_jobs
-                    WHERE batch_id = ? ORDER BY created_at, id LIMIT 1
+                    WHERE batch_id = ? ORDER BY created_at, rowid LIMIT 1
                     """,
                     (batch_id,),
                 ).fetchone()
@@ -3805,7 +3972,7 @@ def create_app(
                             """
                             SELECT id FROM video_generation_jobs
                             WHERE batch_id = ? AND status = 'queued'
-                            ORDER BY created_at, id LIMIT 1
+                            ORDER BY created_at, rowid LIMIT 1
                             """,
                             (batch_id,),
                         ).fetchone()
@@ -3840,101 +4007,126 @@ def create_app(
                             )
                             return
 
-            concurrency = video_model_settings().concurrency
-            while True:
-                claimed_ids: list[str] = []
-                with connect(database_path) as connection:
-                    queued = connection.execute(
-                        """
-                        SELECT id FROM video_generation_jobs
-                        WHERE batch_id = ? AND status = 'queued'
-                        ORDER BY created_at, id LIMIT ?
-                        """,
-                        (batch_id, concurrency),
-                    ).fetchall()
-                    if not queued:
-                        return
-                    for row in queued:
-                        claimed = connection.execute(
-                            """
-                            UPDATE video_generation_jobs
-                            SET status = 'running', error = '', updated_at = ?
-                            WHERE id = ? AND status = 'queued'
-                            """,
-                            (utc_now(), row["id"]),
-                        )
-                        if claimed.rowcount:
-                            claimed_ids.append(row["id"])
-                if not claimed_ids:
-                    return
-
-                shared_reference_urls: dict[str, str] | None = None
-                tunnel_started = False
-                try:
-                    files: dict[str, Path] = {}
-                    with connect(database_path) as connection:
-                        jobs = connection.execute(
-                            """
-                            SELECT * FROM video_generation_jobs
-                            WHERE id IN ({})
-                            """.format(",".join("?" for _ in claimed_ids)),
-                            claimed_ids,
-                        ).fetchall()
-                    for job in jobs:
-                        if job["provider_task_id"]:
-                            continue
-                        _, job_files = video_job_reference_files(job)
-                        files.update(job_files)
-                    if files:
-                        shared_reference_urls = asset_tunnel.start(
-                            batch["project_id"], files
-                        )
-                        tunnel_started = True
-                        asset_tunnel.verify_urls(shared_reference_urls)
-                    with ThreadPoolExecutor(max_workers=len(claimed_ids)) as executor:
-                        futures = [
-                            executor.submit(
-                                process_video_job, job_id, shared_reference_urls
-                            )
-                            for job_id in claimed_ids
-                        ]
-                        for future in futures:
-                            future.result()
-                except (
-                    HTTPException,
-                    OSError,
-                    RuntimeError,
-                    KeyError,
-                    ValueError,
-                ) as error:
-                    message = str(error.detail) if isinstance(error, HTTPException) else str(error)
-                    with connect(database_path) as connection:
-                        connection.execute(
-                            """
-                            UPDATE video_generation_jobs
-                            SET status = 'interrupted', error = ?, updated_at = ?
-                            WHERE id IN ({}) AND status = 'running'
-                            """.format(",".join("?" for _ in claimed_ids)),
-                            [message, utc_now(), *claimed_ids],
-                        )
-                finally:
-                    if tunnel_started:
-                        asset_tunnel.stop()
-                with connect(database_path) as connection:
-                    interrupted = connection.execute(
-                        """
-                        SELECT id FROM video_generation_jobs
-                        WHERE id IN ({}) AND status = 'interrupted'
-                        LIMIT 1
-                        """.format(",".join("?" for _ in claimed_ids)),
-                        claimed_ids,
-                    ).fetchone()
-                if interrupted is not None:
-                    return
+            with api_batch_lock:
+                dispatch_api_batch(batch_id, batch, gateway)
         finally:
             with batch_guard:
                 active_video_batches.discard(batch_id)
             finish_automatic_exports(batch_id)
+
+    def dispatch_api_batch(batch_id, batch, gateway):
+        concurrency = max(1, min(MAX_VIDEO_CONCURRENCY, video_model_settings().concurrency))
+        while True:
+            claimed_ids: list[str] = []
+            with connect(database_path) as connection:
+                if connection.execute("SELECT 1 FROM video_batch_holds WHERE batch_id=?", (batch_id,)).fetchone():
+                    connection.execute("""UPDATE video_generation_jobs SET status='interrupted',
+                        error='本批因质量核验暂停' WHERE batch_id=? AND status='queued'""", (batch_id,))
+                    return
+                queued = connection.execute(
+                    """
+                    SELECT id FROM video_generation_jobs
+                    WHERE batch_id = ? AND status = 'queued'
+                    ORDER BY created_at, rowid LIMIT ?
+                    """,
+                    (batch_id, concurrency),
+                ).fetchall()
+                if not queued:
+                    return
+                for row in queued:
+                    claimed = connection.execute(
+                        """
+                        UPDATE video_generation_jobs
+                        SET status = 'running', error = '', updated_at = ?
+                        WHERE id = ? AND status = 'queued'
+                        """,
+                        (utc_now(), row["id"]),
+                    )
+                    if claimed.rowcount:
+                        claimed_ids.append(row["id"])
+            if not claimed_ids:
+                return
+
+            shared_reference_urls: dict[str, str] | None = None
+            tunnel_started = False
+            try:
+                files: dict[str, Path] = {}
+                with connect(database_path) as connection:
+                    jobs = connection.execute(
+                        """
+                        SELECT * FROM video_generation_jobs
+                        WHERE id IN ({})
+                        """.format(",".join("?" for _ in claimed_ids)),
+                        claimed_ids,
+                    ).fetchall()
+                for job in jobs:
+                    if job["provider_task_id"]:
+                        continue
+                    _, job_files = video_job_reference_files(job)
+                    files.update(job_files)
+                if files:
+                    def report(message, delay):
+                        with connect(database_path) as db:
+                            require_video_batch_unheld(db, batch["project_id"], batch_id)
+                            production.require_current(db, batch["project_id"], batch_id)
+                            db.execute("UPDATE production_batches SET message=?,retry_at=? WHERE batch_id=?",
+                                       (message, int(production.time())+delay if delay else 0, batch_id))
+                    tunnel_started = gateway is None
+                    shared_reference_urls = production.prepare_gateway(
+                        gateway or asset_tunnel, batch["project_id"], files, report, publish=gateway is not None)
+                # Keep the account and transport scoped to the claimed jobs.
+                # A pending render does not need its own open socket.
+                batch_credentials = video_model_credentials()
+                with httpx.Client(
+                    transport=model_transport, timeout=httpx.Timeout(60, connect=30, pool=300),
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                    follow_redirects=True,
+                ) as client, ThreadPoolExecutor(max_workers=len(claimed_ids)) as executor:
+                    futures = [
+                        executor.submit(
+                            process_video_job, job_id, shared_reference_urls, client, batch_credentials, gateway or asset_tunnel
+                        )
+                        for job_id in claimed_ids
+                    ]
+                    for future in futures:
+                        future.result()
+            except (
+                HTTPException,
+                OSError,
+                RuntimeError,
+                KeyError,
+                ValueError,
+            ) as error:
+                message = str(error.detail) if isinstance(error, HTTPException) else str(error)
+                with connect(database_path) as connection:
+                    connection.execute(
+                        """
+                        UPDATE video_generation_jobs
+                        SET status = 'interrupted', error = ?, updated_at = ?
+                        WHERE id IN ({}) AND status = 'running'
+                        """.format(",".join("?" for _ in claimed_ids)),
+                        [message, utc_now(), *claimed_ids],
+                    )
+            finally:
+                with connect(database_path) as db:
+                    db.execute("UPDATE production_batches SET message='',retry_at=0 WHERE batch_id=? AND message!=''", (batch_id,))
+                if tunnel_started:
+                    asset_tunnel.stop()
+                sync_service.mark_dirty()
+            with connect(database_path) as connection:
+                interrupted = connection.execute(
+                    """
+                    SELECT id FROM video_generation_jobs
+                    WHERE id IN ({}) AND status = 'interrupted'
+                    LIMIT 1
+                    """.format(",".join("?" for _ in claimed_ids)),
+                    claimed_ids,
+                ).fetchone()
+            if interrupted is not None:
+                with connect(database_path) as db:
+                    db.execute("""UPDATE video_generation_jobs SET status='interrupted',
+                        error='前序任务中断，本组尚未提交' WHERE batch_id=? AND status='queued'""", (batch_id,))
+                return
 
     @application.get("/api/settings/text-model", response_model=TextModelSettingsOut)
     def get_text_model_settings() -> TextModelSettingsOut:
@@ -4111,6 +4303,11 @@ def create_app(
     def update_video_model_settings(
         payload: VideoModelSettingsUpdate,
     ) -> VideoModelSettingsOut:
+        if not payload.apiKey:
+            with connect(database_path) as db:
+                old = db.execute("SELECT base_url FROM model_settings WHERE kind='video'").fetchone()
+            if old and old[0].rstrip("/") != payload.baseUrl.rstrip("/"):
+                raise HTTPException(409, "视频接口地址已更换，请重新填写对应密钥")
         if payload.apiKey:
             try:
                 credentials.set("video-model-api-key", payload.apiKey)
@@ -4365,6 +4562,16 @@ def create_app(
                 "SELECT * FROM projects WHERE id = ?", (project_id,)
             ).fetchone()
         return row_to_project(row)
+
+    @application.get("/api/projects/{project_id}/source-summary")
+    def source_summary(project_id: str):
+        # Do not serialize a whole novel every time the production view opens.
+        with connect(database_path) as db:
+            row = db.execute(
+                "SELECT title, char_count AS charCount, updated_at AS updatedAt FROM project_sources WHERE project_id=?",
+                (project_id,),
+            ).fetchone()
+        return dict(row) if row else None
 
     @application.get("/api/projects/{project_id}/source", response_model=SourceOut | None)
     def get_project_source(project_id: str) -> SourceOut | None:
@@ -4883,7 +5090,7 @@ def create_app(
                     status_code=409,
                     detail="本稿尚未通过AI复核；可采用当前稿人工确认，AI复核为可选项",
                 )
-            screenplay.approvalBasis = ("ai-assisted" if screenplay_fidelity_ready(screenplay)
+            screenplay.approvalBasis = ("automatic" if payload and payload.automatic else "ai-assisted" if screenplay_fidelity_ready(screenplay)
                                         and screenplay_within_timing_tolerance(screenplay) else "human")
             connection.execute(
                 """
@@ -5545,6 +5752,131 @@ def create_app(
                 files[logical_id] = image_path
         return files
 
+    @application.post("/api/projects/{project_id}/video-plan/preview-api")
+    def preview_video_api(project_id: str, payload: VideoPlanSelectionPayload):
+        rows, assets, _ = video_plan_inputs(project_id)
+        items, _, _ = build_current_video_plan(rows, assets)
+        with connect(database_path) as db:
+            row = db.execute("SELECT base_url,model FROM model_settings WHERE kind='video'").fetchone()
+        profile = happywan.selected(resolved_data_dir, row['base_url'], row['model']) if row else None
+        if not profile:
+            return None
+        selected = [i for i in items if i.id in payload.selectedItemIds]
+        if len(selected) != len(payload.selectedItemIds):
+            raise HTTPException(409, "分镜范围已变化")
+        apply_video_reference_image_ids(selected, payload.referenceImageIds)
+        groups = happywan.group_map(rows)
+        clips = []
+        for part in happywan.pack(selected, profile):
+            seconds = max(profile.minSeconds, sum(i.durationSeconds for i in part))
+            prompt = happywan.compile_prompt(part, groups, api_references(part), profile)
+            clips.append(dict(ids=[i.id for i in part], seconds=seconds, priceFen=profile.price(seconds), prompt=prompt))
+        return dict(clips=clips, model=profile.model, template=profile.template)
+
+    def cut_preview(db, pid, items, groups, profile, versions):
+        return film_cut.preview(db, resolved_data_dir, pid, items, groups, profile, versions, api_references)
+
+    def current_cut(pid):
+        rows, assets, saved = video_plan_inputs(pid)
+        items, board, library = build_current_video_plan(rows, assets)
+        if saved and saved["storyboard_updated_at"] == board and saved["asset_library_updated_at"] == library:
+            apply_video_reference_image_ids(items, json.loads(saved["payload"]).get("referenceImageIds", {}))
+        with connect(database_path) as db:
+            items, issue = current_batch_scope(db, pid, items)
+            if issue or not items:
+                raise HTTPException(409, issue or "本批还没有分镜")
+            settings = db.execute("SELECT base_url,model FROM model_settings WHERE kind='video'").fetchone()
+            profile = happywan.selected(resolved_data_dir, settings["base_url"], settings["model"]) if settings else None
+            if not profile:
+                raise HTTPException(409, "请先选择可用的视频 API")
+            cut = cut_preview(db, pid, items, happywan.group_map(rows), profile, (board, library))
+            cut["active"] = bool(db.execute("""SELECT 1 FROM video_generation_jobs
+                WHERE project_id=? AND status IN ('queued','running') LIMIT 1""", (pid,)).fetchone())
+            cut["exportId"] = None
+            cut["pendingExport"] = False
+            cut["retryBatch"] = None
+            cut["busyElsewhere"] = bool(db.execute("""SELECT 1 FROM video_generation_jobs
+                WHERE status IN ('queued','running') AND backend='api' AND project_id<>? LIMIT 1""", (pid,)).fetchone())
+            missing_ids = {i for c in cut["clips"] if not c["takeId"] for i in c["ids"]}
+            if missing_ids:
+                missing = [item for item in items if item.id in missing_ids]
+                prior = find_video_submission(db, pid, board, library, missing,
+                    video_signature(db, {"model":"api"}), continuation=cut["fingerprint"])
+                if prior:
+                    cut["retryBatch"] = prior["batch_id"]
+                # A lost receipt may still be billed. Never resubmit it as a gap.
+                for row in db.execute("""SELECT j.batch_id, j.plan_item_id FROM video_generation_jobs j
+                        JOIN api_video_requests r ON r.job_id=j.id
+                        WHERE j.project_id=? AND r.pending=1 AND j.status!='completed'""", (pid,)):
+                    if missing_ids.intersection(row["plan_item_id"].split("+")):
+                        cut["retryBatch"] = row["batch_id"]
+                        break
+            ids = [c["takeId"] for c in cut["clips"]]
+            if all(ids):
+                pending = db.execute("""SELECT j.id FROM video_auto_exports a
+                    JOIN video_generation_jobs j ON j.batch_id=a.batch_id AND j.project_id=a.project_id
+                    WHERE a.project_id=? AND a.error=''
+                    AND NOT EXISTS (SELECT 1 FROM local_video_exports e
+                                    WHERE e.project_id=a.project_id AND e.batch_id=a.batch_id)
+                    AND NOT EXISTS (SELECT 1 FROM video_generation_jobs other
+                                    WHERE other.project_id=a.project_id AND other.batch_id=a.batch_id
+                                    AND other.status!='completed')""", (pid,))
+                cut["pendingExport"] = bool(set(ids).intersection(r[0] for r in pending))
+                for row in db.execute("""SELECT id, payload, status FROM local_video_exports
+                        WHERE project_id=? ORDER BY rowid DESC""", (pid,)):
+                    if [c["id"] for c in json.loads(row["payload"])["clips"]] == ids:
+                        cut["exportId"] = row["id"]
+                        break
+        refs = {i.id: {r.assetId:r.imageId for r in i.assetReferences if r.imageId and not r.requiresStateSelection} for i in items}
+        return cut, profile, board, library, refs
+
+    @application.get("/api/projects/{pid}/film/cut")
+    def film_cut_preview(pid: str):
+        return current_cut(pid)[0]
+
+    @application.post("/api/projects/{pid}/film/finish")
+    def finish_film(pid: str, request: film_cut.FinishRequest, background: BackgroundTasks):
+        with video_submission_lock:
+            require_valid_published_scope(pid)
+            cut, profile, board, library, refs = current_cut(pid)
+            if request.fingerprint != cut["fingerprint"] or cut["active"]:
+                raise HTTPException(409, "视频或计费计划已变化，请刷新核对，未重复提交")
+            try:
+                sources = film_cut.freeze(resolved_data_dir, pid, cut["clips"])
+            except OSError as exc:
+                raise HTTPException(409, "本机原片不可用，请刷新后重新核对") from exc
+            if not sources:
+                raise HTTPException(409, "没有可沿用的原片，请使用一键制作")
+            missing = [i for c in cut["clips"] if not c["takeId"] for i in c["ids"]]
+            if missing:
+                if cut["retryBatch"]:
+                    raise HTTPException(409, "本次补拍已有记录，请在任务中心恢复原任务，未重复提交")
+                if not request.acceptCharges:
+                    raise HTTPException(409, "还有缺段，本地粗剪不会启动付费生成")
+                payload = VideoQueueRequest(autoPrepare=True, autoExport=True, itemIds=missing,
+                    storyboardUpdatedAt=board, assetLibraryUpdatedAt=library,
+                    referenceImageIds={i:refs[i] for i in missing})
+                jobs = enqueue_video_production_plan(pid, background, payload,
+                    fill=dict(**cut, sources=sources, profile=profile.model_dump(), refs=refs))
+                return dict(batchId=jobs[0].batchId, local=False)
+            # Local-only path. Reuse an exact source list even after an interrupted render.
+            with connect(database_path) as db:
+                db.execute("BEGIN IMMEDIATE")
+                prior = db.execute("SELECT batch_id,status,payload FROM local_video_exports WHERE project_id=? AND id=?",
+                                   (pid,cut["exportId"])).fetchone()
+                same = prior and ([c["sha256"] for c in json.loads(prior["payload"])["clips"]]
+                                  == [c["sha256"] for c in sources])
+                if same:
+                    batch = prior["batch_id"]
+                else:
+                    existing = db.execute("SELECT batch_id FROM film_cut_sources WHERE project_id=? AND clips=?",
+                                          (pid, json.dumps(sources))).fetchone()
+                    batch = existing[0] if existing else str(uuid4())
+                    if not existing:
+                        film_cut.save(db, resolved_data_dir, pid, batch, sources, utc_now())
+            record = enqueue_local_export(pid, batch, background)
+            return dict(batchId=record["batchId"], local=True, exportId=record["id"])
+
     @application.get(
         "/api/projects/{project_id}/video-plan",
         response_model=VideoProductionPlanOut,
@@ -5569,8 +5901,8 @@ def create_app(
         with connect(database_path) as connection:
             batch_items, batch_issue = current_batch_scope(connection, project_id, items)
             backend_row = connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
-            fingerprint = submission_fingerprint(storyboard_updated_at, asset_library_updated_at, batch_items, backend_row['model'] if backend_row else 'api')
-            submitted = find_video_submission(connection,project_id,storyboard_updated_at,asset_library_updated_at,batch_items,backend_row['model'] if backend_row else 'api')
+            fingerprint = submission_fingerprint(storyboard_updated_at, asset_library_updated_at, batch_items, video_signature(connection, backend_row))
+            submitted = find_video_submission(connection,project_id,storyboard_updated_at,asset_library_updated_at,batch_items,video_signature(connection, backend_row))
             continuation = latest_continuation(connection,project_id,batch_items,storyboard_updated_at,asset_library_updated_at,resolved_data_dir) if backend_row and backend_row['model']=='comfyui' else None
         item_ids = {item.id for item in items}
         return VideoProductionPlanOut(
@@ -5677,6 +6009,38 @@ def create_app(
             confirmedAt=now,
         )
 
+    @application.post("/api/projects/{pid}/film/production/{bid}/resume")
+    def resume_film_production(pid: str, bid: str, request: production.Resume, background: BackgroundTasks):
+        """Explicitly continue one interrupted batch, never all project tasks."""
+        with video_submission_lock, connect(database_path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            status = production.progress(db, pid)
+            if not status or status["batchId"] != bid:
+                raise HTTPException(404, "当前项目没有此制作批次")
+            if (status["active"] or status["unknown"] or status["interrupted"] != request.expectedCount
+                    or status["unsentFen"] != request.expectedFen):
+                raise HTTPException(409, "原任务状态或费用已变化，请刷新核对，未重复提交")
+            require_video_batch_unheld(db, pid, bid)
+            if status["unsent"]:
+                production.require_current(db, pid, bid)
+                settings = db.execute("SELECT base_url,model FROM model_settings WHERE kind='video'").fetchone()
+                profile = happywan.selected(resolved_data_dir, *settings) if settings else None
+                if not profile or happywan.spent(db)>happywan.catalog(resolved_data_dir).limitFen:
+                    raise HTTPException(409, "请检查视频模型配置及本机费用限额")
+                for row in db.execute("""SELECT j.plan_item_id,r.profile FROM video_generation_jobs j
+                    JOIN api_video_requests r ON j.id=r.job_id WHERE j.project_id=? AND j.batch_id=?
+                    AND j.status='interrupted' AND COALESCE(j.provider_task_id,'')=''""",(pid,bid)):
+                    if profile != happywan.Profile.model_validate_json(row["profile"]):
+                        raise HTTPException(409, "视频模型或当前报价已变化，请检查原批次设置")
+                    production.assert_known(db, pid, set(row["plan_item_id"].split("+")))
+            count = db.execute("""UPDATE video_generation_jobs SET status='queued',error='',updated_at=?
+                WHERE project_id=? AND batch_id=? AND backend='api' AND status='interrupted'
+                AND id IN (SELECT job_id FROM api_video_requests WHERE pending=0)""",(utc_now(),pid,bid)).rowcount
+            if count != request.expectedCount:
+                raise HTTPException(409, "视频任务状态已变化，请刷新后继续")
+        background.add_task(process_video_batch,bid)
+        return {"resumed":count}
+
     @application.post(
         "/api/projects/{project_id}/video-plan/queue",
         response_model=list[ProjectTaskOut],
@@ -5687,7 +6051,7 @@ def create_app(
         with video_submission_lock:
             return enqueue_video_production_plan(project_id, background_tasks, payload)
 
-    def enqueue_video_production_plan(project_id, background_tasks, payload):
+    def enqueue_video_production_plan(project_id, background_tasks, payload, *, fill=None):
         require_valid_published_scope(project_id)
         continuation = None
         continuation_data = None
@@ -5710,6 +6074,10 @@ def create_app(
                 raise HTTPException(409, '分镜或资产已更新，请刷新后再生成，未提交任何任务')
             with connect(database_path) as connection:
                 scoped_items, scope_issue = current_batch_scope(connection, project_id, all_plan_items)
+                if fill:
+                    if scope_issue:
+                        raise HTTPException(409, scope_issue)
+                    apply_video_reference_image_ids(scoped_items, fill["refs"])
                 if payload.continuation:
                     backend_row=connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
                     if not backend_row or backend_row['model']!='comfyui':raise HTTPException(409,'整集续做目前只支持H3通道')
@@ -5753,9 +6121,9 @@ def create_app(
             # or retrying a response cannot spend text or GPU resources twice.
             with connect(database_path) as connection:
                 backend_row = connection.execute("SELECT model FROM model_settings WHERE kind='video-backend'").fetchone()
-                continuation_signature=continuation['sourceFingerprint'] if continuation else None
-                fingerprint = submission_fingerprint(storyboard_version, asset_version, selected_items, backend_row['model'] if backend_row else 'api', payload.replaceRejectedBatch,continuation_signature)
-                existing = find_video_submission(connection,project_id,storyboard_version,asset_version,selected_items,backend_row['model'] if backend_row else 'api',payload.replaceRejectedBatch,continuation_signature)
+                continuation_signature=fill['fingerprint'] if fill else continuation['sourceFingerprint'] if continuation else None
+                fingerprint = submission_fingerprint(storyboard_version, asset_version, selected_items, video_signature(connection, backend_row), payload.replaceRejectedBatch,continuation_signature)
+                existing = find_video_submission(connection,project_id,storyboard_version,asset_version,selected_items,video_signature(connection, backend_row),payload.replaceRejectedBatch,continuation_signature)
                 if existing:
                     return [row_to_video_generation_task(row) for row in connection.execute('SELECT * FROM video_generation_jobs WHERE project_id=? AND batch_id=? ORDER BY created_at,id', (project_id,existing['batch_id']))]
         else:
@@ -5764,9 +6132,15 @@ def create_app(
         h3_reference_count = 0
         if not backend.configured:
             raise HTTPException(status_code=409, detail="当前视频生成通道尚未配置完整")
+        profile = None
         if backend.activeBackend == "api":
             api_settings, _ = video_model_credentials()
+            profile = happywan.selected(resolved_data_dir, api_settings.baseUrl, api_settings.model)
             request_seconds = VIDEO_REQUEST_SECONDS
+            if profile:
+                test_video_model_connection()
+                request_seconds = profile.maxSeconds
+                h8_groups = happywan.group_map(storyboard_rows)
             model_name = api_settings.model
             if asset_tunnel.cloudflared_path() is None:
                 raise HTTPException(
@@ -5782,6 +6156,10 @@ def create_app(
             request_seconds = H3_REQUEST_SECONDS
             model_name = comfy_settings.model
             h3_reference_count = reference_capacity(json.loads(comfy_settings.workflowJson))
+        if fill and (not profile or profile.model_dump() != fill['profile']):
+            raise HTTPException(409,'视频 API 或费用已变化，请刷新后重新核对')
+        if not profile and any(item.authored for item in selected_items):
+            raise HTTPException(409, "当前导演稿需使用匹配的分段视频 API，请检查模型设置")
         all_plan_items_by_id = {item.id: item for item in all_plan_items}
         if backend.activeBackend == "comfyui":
             sequence_error = h3_batch_sequence_error(selected_items, all_plan_items)
@@ -5811,16 +6189,29 @@ def create_app(
                 key=lambda item: (item.episodeNumber, item.groupIndex),
             )]
             if backend.activeBackend == "comfyui"
-            else pack_video_plan_items(selected_items, request_seconds)
+            else happywan.pack(selected_items, profile) if profile else pack_video_plan_items(selected_items, request_seconds)
         )
+        if fill:
+            actual = [([i.id for i in part], max(profile.minSeconds, sum(i.durationSeconds for i in part)),
+                       happywan.compile_prompt(part, h8_groups, api_references(part), profile)) for part in video_batches]
+            if actual != [(c['ids'], c['seconds'], c['prompt']) for c in fill['clips'] if not c['takeId']]:
+                raise HTTPException(409, '视频分段已变化，请刷新后重新核对')
         pending_h3_jobs: dict[str, str] = {}
         with asset_library_write_lock, connect(database_path) as connection:
             connection.execute('BEGIN IMMEDIATE')
+            if profile:
+                production.assert_known(connection, project_id, {item.id for item in selected_items})
             # Recheck versions after potentially slow cloud connectivity checks.
             current_assets = connection.execute('SELECT updated_at FROM project_assets WHERE project_id=?',(project_id,)).fetchone()
             current_boards = connection.execute('SELECT MAX(updated_at) FROM project_storyboards WHERE project_id=?',(project_id,)).fetchone()[0]
             if current_assets['updated_at'] != asset_version or current_boards != storyboard_version:
                 raise HTTPException(409, '分镜或资产已更新，请刷新后再生成，未提交任何任务')
+            if fill:
+                fresh = cut_preview(connection, project_id, scoped_items, h8_groups, profile,
+                                    (storyboard_version, asset_version))
+                if fresh["fingerprint"] != fill["fingerprint"]:
+                    raise HTTPException(409, "可沿用的视频或设置已变化，请刷新后再继续")
+                film_cut.save(connection, resolved_data_dir, project_id, batch_id, fill["sources"], utc_now())
             if continuation:
                 fresh,_,_=source_context(connection,project_id,continuation['sourceBatchId'],scoped_items,storyboard_version,asset_version,resolved_data_dir)
                 if fresh['sourceFingerprint']!=continuation['sourceFingerprint']:
@@ -5829,6 +6220,8 @@ def create_app(
                                    (batch_id,project_id,continuation['sourceBatchId'],json.dumps(continuation_data,ensure_ascii=False),utc_now()))
             if payload:
                 selection = VideoPlanSelectionPayload(selectedItemIds=[item.id for item in selected_items], referenceImageIds={item.id:{ref.assetId:ref.imageId for ref in item.assetReferences} for item in selected_items})
+                if fill:
+                    selection.referenceImageIds.update(fill["refs"])
                 if continuation:
                     reused_ids={clip['planItemId'] for clip in continuation_data['clips']}
                     selection.referenceImageIds.update({item.id:{ref.assetId:ref.imageId for ref in item.assetReferences} for item in scoped_items if item.id in reused_ids})
@@ -5837,54 +6230,21 @@ def create_app(
                 connection.execute('INSERT INTO video_batch_submissions VALUES(?,?,?,?)', (batch_id,project_id,fingerprint,utc_now()))
                 if payload.autoExport:
                     request_auto_export(connection,project_id,batch_id,utc_now)
+                    if profile:
+                        production.register(connection, project_id, batch_id, utc_now(), storyboard_version, asset_version)
             for items in video_batches:
                 now = utc_now()
                 job_id = str(uuid4())
-                references_by_id: dict[str, dict[str, object]] = {}
-                for item in items:
-                    for reference in item.assetReferences:
-                        if reference.identityMasterId:
-                            identity_logical_id = (
-                                f"identity:{reference.assetId}:"
-                                f"{reference.identityMasterId}"
-                            )
-                            identity_reference = references_by_id.setdefault(
-                                identity_logical_id,
-                                {
-                                    "logicalId": identity_logical_id,
-                                    "assetId": reference.assetId,
-                                    "assetKind": reference.kind,
-                                    "imageId": reference.identityMasterId,
-                                    "name": reference.name,
-                                    "role": "identity",
-                                    "itemIds": [],
-                                },
-                            )
-                            identity_item_ids = identity_reference["itemIds"]
-                            if (
-                                isinstance(identity_item_ids, list)
-                                and item.id not in identity_item_ids
-                            ):
-                                identity_item_ids.append(item.id)
-                        logical_id = f"{reference.assetId}:{reference.imageId}"
-                        saved_reference = references_by_id.setdefault(
-                            logical_id,
-                            {
-                                "logicalId": logical_id,
-                                "assetId": reference.assetId,
-                                "assetKind": reference.kind,
-                                "imageId": reference.imageId,
-                                "name": reference.name,
-                                "role": "state",
-                                "itemIds": [],
-                            },
-                        )
-                        item_ids = saved_reference["itemIds"]
-                        if isinstance(item_ids, list) and item.id not in item_ids:
-                            item_ids.append(item.id)
-                references = list(references_by_id.values())
+                references = api_references(items)
                 first_item = items[0]
                 job_seconds = int(sum(item.durationSeconds for item in items)) if backend.activeBackend=='comfyui' else request_seconds
+                if profile:
+                    job_seconds = max(profile.minSeconds, sum(item.durationSeconds for item in items))
+                    compiled = happywan.compile_prompt(items, h8_groups, references, profile)
+                    price = profile.price(job_seconds)
+                    happywan.reserve(connection, resolved_data_dir, price)
+                    connection.execute('INSERT INTO api_video_requests(job_id,profile,estimate_fen) VALUES(?,?,?)',
+                                       (job_id, profile.model_dump_json(), price))
                 if backend.activeBackend == "comfyui" and (
                     first_item.groupIndex > 1 or first_item.episodeNumber > 1
                 ):
@@ -5995,7 +6355,7 @@ def create_app(
                         (
                             "视频提示词待后台编译（任务与进度已保存）"
                             if backend.activeBackend == "comfyui"
-                            else build_video_batch_prompt(
+                            else compiled if profile else build_video_batch_prompt(
                                 items, request_seconds, model_name
                             )
                         ),
@@ -6018,7 +6378,7 @@ def create_app(
             rows = connection.execute(
                 """
                 SELECT * FROM video_generation_jobs
-                WHERE batch_id = ? ORDER BY created_at, id
+                WHERE batch_id = ? ORDER BY created_at, rowid
                 """,
                 (batch_id,),
             ).fetchall()
@@ -6280,12 +6640,25 @@ def create_app(
             rows = connection.execute(
                 """
                 SELECT * FROM asset_generation_jobs
-                WHERE batch_id = ? ORDER BY created_at, id
+                WHERE batch_id = ? ORDER BY created_at, rowid
                 """,
                 (batch_id,),
             ).fetchall()
         background_tasks.add_task(process_generation_batch, batch_id)
         return [row_to_generation_task(row) for row in rows]
+
+    @application.get("/api/projects/{project_id}/video-takes/{task_id}")
+    def video_take(project_id: str, task_id: str):
+        with connect(database_path) as db:
+            row = db.execute(
+                "SELECT prompt, seconds, reference_assets FROM video_generation_jobs WHERE project_id=? AND id=?",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "本项目中没有该视频任务")
+        refs = json.loads(row["reference_assets"] or "[]")
+        return {"prompt": row["prompt"], "seconds": row["seconds"],
+                "references": [{k: ref.get(k, "") for k in ("assetId","imageId","name","role")} for ref in refs]}
 
     @application.get(
         "/api/projects/{project_id}/tasks", response_model=list[ProjectTaskOut]
@@ -6337,6 +6710,7 @@ def create_app(
         project_id: str, task_id: str, background_tasks: BackgroundTasks
     ) -> ProjectTaskOut:
         with connect(database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
             image_row = connection.execute(
                 """
                 SELECT * FROM asset_generation_jobs
@@ -6382,6 +6756,12 @@ def create_app(
                     "SELECT * FROM asset_generation_jobs WHERE id = ?", (task_id,)
                 ).fetchone()
             else:
+                pricing = connection.execute("SELECT * FROM api_video_requests WHERE job_id=?", (task_id,)).fetchone()
+                if pricing:
+                    if pricing['pending']:
+                        raise HTTPException(409, '提交结果未知，已阻止重复扣费，请核对服务商订单')
+                    happywan.reserve(connection, resolved_data_dir, pricing['estimate_fen'])
+                    connection.execute('UPDATE api_video_requests SET attempts=attempts+1 WHERE job_id=?', (task_id,))
                 connection.execute(
                     """
                     UPDATE video_generation_jobs
@@ -6422,7 +6802,8 @@ def create_app(
                 """
                 SELECT * FROM asset_generation_jobs
                 WHERE project_id = ? AND status IN ('queued', 'interrupted')
-                ORDER BY created_at, id
+                  AND NOT EXISTS (SELECT 1 FROM image_submission_guard g WHERE g.job_id=asset_generation_jobs.id)
+                ORDER BY created_at, rowid
                 """,
                 (project_id,),
             ).fetchall()
@@ -6431,22 +6812,26 @@ def create_app(
                 SELECT * FROM video_generation_jobs
                 WHERE project_id = ? AND status IN ('queued', 'interrupted')
                   AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
+                  AND NOT EXISTS (SELECT 1 FROM api_video_requests r WHERE r.job_id=video_generation_jobs.id AND r.pending=1)
                   AND (backend != 'comfyui' OR NOT EXISTS (
                     SELECT 1 FROM video_generation_jobs failed
                     WHERE failed.batch_id = video_generation_jobs.batch_id
                       AND failed.status = 'failed'
                   ))
-                ORDER BY created_at, id
+                ORDER BY created_at, rowid
                 """,
                 (project_id,),
             ).fetchall()
             if not image_rows and not video_rows:
+                if connection.execute("SELECT 1 FROM image_submission_guard WHERE project_id=?", (project_id,)).fetchone():
+                    raise HTTPException(409, "图片提交结果未知，已阻止重发，请核对服务商记录")
                 raise HTTPException(status_code=409, detail="没有可恢复的生成任务")
             connection.execute(
                 """
                 UPDATE asset_generation_jobs
                 SET status = 'queued', error = '', updated_at = ?
                 WHERE project_id = ? AND status = 'interrupted'
+                  AND NOT EXISTS (SELECT 1 FROM image_submission_guard g WHERE g.job_id=asset_generation_jobs.id)
                 """,
                 (utc_now(), project_id),
             )
@@ -6456,6 +6841,7 @@ def create_app(
                 SET status = 'queued', error = '', updated_at = ?
                 WHERE project_id = ? AND status = 'interrupted'
                   AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
+                  AND NOT EXISTS (SELECT 1 FROM api_video_requests r WHERE r.job_id=video_generation_jobs.id AND r.pending=1)
                   AND (backend != 'comfyui' OR NOT EXISTS (
                     SELECT 1 FROM video_generation_jobs failed
                     WHERE failed.batch_id = video_generation_jobs.batch_id
@@ -6468,7 +6854,8 @@ def create_app(
                 """
                 SELECT * FROM asset_generation_jobs
                 WHERE project_id = ? AND status = 'queued'
-                ORDER BY created_at, id
+                  AND NOT EXISTS (SELECT 1 FROM image_submission_guard g WHERE g.job_id=asset_generation_jobs.id)
+                ORDER BY created_at, rowid
                 """,
                 (project_id,),
             ).fetchall()
@@ -6477,7 +6864,8 @@ def create_app(
                 SELECT * FROM video_generation_jobs
                 WHERE project_id = ? AND status = 'queued'
                   AND NOT EXISTS (SELECT 1 FROM video_batch_holds h WHERE h.batch_id=video_generation_jobs.batch_id)
-                ORDER BY created_at, id
+                  AND NOT EXISTS (SELECT 1 FROM api_video_requests r WHERE r.job_id=video_generation_jobs.id AND r.pending=1)
+                ORDER BY created_at, rowid
                 """,
                 (project_id,),
             ).fetchall()
@@ -6551,7 +6939,8 @@ def create_app(
             raise HTTPException(status_code=404, detail="本地参考图文件不存在")
         return FileResponse(candidates[0])
 
-    finish_automatic_exports = register_local_exports(application,database_path,resolved_data_dir,connect,utc_now)
+    prepared_film.register(application,database_path,resolved_data_dir,connect,utc_now,video_model_settings,video_backend_settings,process_video_batch,video_model_credentials,model_transport)
+    finish_automatic_exports, enqueue_local_export = register_local_exports(application,database_path,resolved_data_dir,connect,utc_now)
 
     @application.get("/api/projects/{project_id}/videos/{task_id}/content")
     def get_generated_video(project_id: str, task_id: str) -> FileResponse:
@@ -7071,6 +7460,8 @@ def create_app(
                         )
                     try:
                         status_payload = status_response.json()
+                        if not isinstance(status_payload, dict):
+                            raise ValueError("非对象状态")
                     except ValueError as error:
                         raise HTTPException(status_code=502, detail="图像任务状态无法识别") from error
                     if status_payload.get("is_final") is True:
@@ -7218,7 +7609,7 @@ def create_app(
         credentials=image_model_credentials,signature=asset_standard_signature,aspect_ratio=asset_aspect_ratio,
         is_collective=is_collective_character,process_batch=process_generation_batch,row_to_task=row_to_generation_task,
         now=utc_now,write_lock=asset_library_write_lock,require_scope=require_valid_published_scope)
-    register_asset_automation_routes(application, database_path, connect,
+    film_assets = register_asset_automation_routes(application, database_path, connect,
         library_type=AssetLibraryPayload, card_result_type=AssetCardBatchResult,
         text_credentials=text_model_credentials, image_credentials=image_model_credentials,
         transport=model_transport, standard_signature=asset_standard_signature,
@@ -7226,10 +7617,56 @@ def create_app(
         process_batch=process_generation_batch, write_lock=asset_library_write_lock,
         plan_type=AssetBatchPlanPayload, plan_item_type=AssetBatchPlanItem)
 
-    register_longform_routes(application, database_path, connect, text_model_credentials,
+    film_longform = register_longform_routes(application, database_path, connect, text_model_credentials,
                              model_transport, ScreenplayEpisode, ScreenplayPayload,
                              normalize_screenplay_timing, apply_screenplay_quality_checks,
                              validate_screenplay_structure, AssetLibraryPayload, AssetItem, asset_library_write_lock)
+
+    from server import film
+
+    def film_config():
+        if video_backend_settings().activeBackend != 'api':
+            raise HTTPException(409, "请在 API 设置中切换到视频 API")
+        settings = video_model_settings()
+        if not settings.configured or not happywan.selected(resolved_data_dir, settings.baseUrl, settings.model):
+            raise HTTPException(409, "请先在视频 API 中选择可用的 HappyWan 配置并保存密钥")
+        return settings
+
+    film.register(application, database_path, connect, utc_now, source=get_project_source,
+        screenplay=get_screenplay, library=get_asset_library, extract=extract_asset_library,
+        approve=lambda pid, version: approve_screenplay(pid, ScreenplayApprovalRequest(
+            acceptCurrentDraft=True, automatic=True, expectedUpdatedAt=version)),
+        boards=lambda pid, version, model, ratio: quick_build_storyboards(pid, QuickStoryboardRequest(
+            screenplayUpdatedAt=version, targetModel=model, aspectRatio=ratio)),
+        assets=film_assets, longform=film_longform, config=film_config, plan=get_video_production_plan,
+        queue=lambda pid, bg, preview: queue_video_production_plan(pid, bg, VideoQueueRequest(
+            autoPrepare=True, autoExport=True, storyboardUpdatedAt=preview.storyboardUpdatedAt,
+            assetLibraryUpdatedAt=preview.assetLibraryUpdatedAt, referenceImageIds={
+                k:v for k,v in preview.referenceImageIds.items() if k in preview.batchItemIds})),
+        verify=test_video_model_connection, tunnel=asset_tunnel,
+        gateway_factory=lambda: None if asset_tunnel_service is not None else TemporaryAssetTunnel(resolved_data_dir))
+
+    def canvas_project_name(pid):
+        with connect(database_path) as db:
+            row = db.execute("SELECT name FROM projects WHERE id=?", (pid,)).fetchone()
+        return row["name"] if row else None
+
+    canvas.models = canvas_models.CanvasModels(
+        resolved_data_dir, connect, database_path,
+        {"text":text_model_credentials, "image":image_model_credentials, "video":video_model_credentials},
+        model_transport, lambda: asset_tunnel_service if asset_tunnel_service is not None else TemporaryAssetTunnel(resolved_data_dir))
+    register_canvas_mcp(application, canvas, canvas_project_name, get_screenplay, get_asset_library, get_storyboards)
+
+    def canvas_video_jobs(pid):
+        with connect(database_path) as db:
+            return db.execute("""
+                SELECT id, title, seconds, plan_item_id, prompt, reference_assets
+                FROM video_generation_jobs WHERE project_id=? AND status='completed'
+                ORDER BY created_at DESC, rowid DESC
+            """, (pid,)).fetchall()
+
+    canvas.mcp.media = CanvasMedia(resolved_data_dir, get_video_production_plan, api_references, canvas_video_jobs,
+                                  asset_reference_file_path, asset_identity_master_file_path)
 
     resolved_static_dir = static_dir
     if resolved_static_dir is None:

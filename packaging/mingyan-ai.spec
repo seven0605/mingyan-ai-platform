@@ -5,6 +5,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 project_root = Path.cwd()
 datas = [
+    (str(project_root / "server" / "canvas"), "server/canvas"),
     (str(project_root / "dist"), "dist"),
     (str(project_root / "server" / "prompts"), "server/prompts"),
 ]

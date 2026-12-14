@@ -1,4 +1,6 @@
 export type PageId =
+  | "film"
+  | "canvas"
   | "workspace"
   | "source"
   | "storyboard"
@@ -220,7 +222,7 @@ export interface ScreenplayEpisode {
 
 export interface Screenplay {
   sourceScopeIssue?: string | null;
-  approvalBasis?: "human" | "ai-assisted" | null;
+  approvalBasis?: "human" | "automatic" | "ai-assisted" | null;
   projectId: string;
   model: string;
   sourceUpdatedAt: string;
@@ -629,5 +631,6 @@ export interface LocalVideoExport {
   error: string;
   retryOf: string | null;
   result: { durationSeconds: number; width: number; height: number; fps: number } | null;
+  episodes?: Array<{ episodeNumber: number; clipCount: number; durationSeconds: number; downloadUrl: string }>;
   downloadUrl: string | null;
 }

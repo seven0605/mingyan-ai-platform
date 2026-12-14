@@ -15,7 +15,7 @@ import { useEffect, useState } from "react";
 import {
   saveComfyUIVideoSettings,
   saveImageModelSettings,
-  saveTextModelSettings,
+  filmCatalog, type FilmProfile, saveTextModelSettings,
   saveVideoBackend,
   saveVideoModelSettings,
   testComfyUIVideoConnection,
@@ -61,7 +61,9 @@ export function ApiSettings({
   onComfyUIVideoSettingsChange,
   onVideoBackendSettingsChange,
 }: ApiSettingsProps) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("image");
+  const [profiles, setProfiles] = useState<FilmProfile[]>([]);
+  useEffect(() => { void filmCatalog().then(data => setProfiles(data.models)).catch(() => setProfiles([])); }, []);
+  const [activeTab, setActiveTab] = useState<SettingsTab>(() => window.location.hash === "#api-video" ? "video" : "image");
   const [baseUrl, setBaseUrl] = useState("");
   const [model, setModel] = useState("");
   const [concurrency, setConcurrency] = useState(3);
@@ -102,15 +104,17 @@ export function ApiSettings({
         setWorkflowJson(comfyUIVideoSettings?.workflowJson || "");
         setAllowInsecureTls(comfyUIVideoSettings?.allowInsecureTls ?? false);
       } else {
-        setBaseUrl(videoSettings?.baseUrl || "");
-        setModel(videoSettings?.model || "");
+        const preset = window.location.hash === "#api-video" && !videoSettings?.model
+          ? profiles.find(p => p.perClipFen > 0) : undefined;
+        setBaseUrl(videoSettings?.baseUrl || preset?.baseUrl || "");
+        setModel(videoSettings?.model || preset?.model || "");
         setConcurrency(videoSettings?.concurrency ?? 3);
       }
       return;
     }
     setBaseUrl(textSettings?.baseUrl || "");
     setModel(textSettings?.model || "");
-  }, [activeTab, comfyUIVideoSettings, imageSettings, isComfyVideo, textSettings, videoSettings]);
+  }, [activeTab, comfyUIVideoSettings, imageSettings, isComfyVideo, textSettings, videoSettings, profiles]);
 
   const hasCredential = "hasCredential" in (settings ?? {})
     ? Boolean((settings as TextModelSettings | ImageModelSettings | VideoModelSettings).hasCredential)
@@ -237,7 +241,7 @@ export function ApiSettings({
       <header className="settings-heading">
         <div>
           <h1>API 设置</h1>
-          <p>填写你自行选择的文本、图像与视频服务；平台不预填或推荐服务商。</p>
+          <p>可选用本机配置的模型，也可以自行填写服务地址和模型 ID。</p>
         </div>
         <div className={settings?.configured ? "model-status configured" : "model-status"}>
           {settings?.configured ? <CheckCircle2 size={18} /> : <Server size={18} />}
@@ -289,7 +293,7 @@ export function ApiSettings({
             disabled={switchingBackend}
           >
             <Video size={19} />
-            <span><strong>视频 API</strong><small>用户自选服务 · 单条 30 秒</small></span>
+            <span><strong>视频 API</strong><small>按模型时长与价格提交</small></span>
             <em>{videoBackendSettings?.apiConfigured ? "已配置" : "未配置"}</em>
           </button>
           <button
@@ -315,6 +319,14 @@ export function ApiSettings({
             </div>
           </div>
 
+          {isVideo && !isComfyVideo && profiles.length>0 && <div className="settings-field">
+            <span>HappyWan · 苏沐 H8</span>
+            {profiles.map(p => <button type="button" key={p.model} className={model===p.model && baseUrl===p.baseUrl ? "button primary" : "button secondary"}
+              onClick={() => {setModel(p.model);setBaseUrl(p.baseUrl);setTestResult(null);setError(null);}}>
+              {p.model} · {p.perClipFen ? (p.perClipFen/100)+" 元/条" : (p.perSecondFen/100)+" 元/秒"}
+            </button>)}
+            <small>720p · 每条 4–45 秒，按剧情实际分段。价格按人民币估算，以账户分组账单为准。选择后填写密钥并保存。</small>
+          </div>}
           <label className="settings-field">
             <span>接口地址</span>
             <input
@@ -346,17 +358,16 @@ export function ApiSettings({
               <input
                 type="number"
                 min={1}
-                max={8}
-                value={concurrency}
-                onChange={(event) => setConcurrency(
-                  Math.min(8, Math.max(1, Number(event.target.value) || 1)),
-                )}
+                max={isImage ? 8 : 200}
+                step={1}
+                value={concurrency || ""}
+                onChange={(event) => setConcurrency(Number(event.target.value))}
                 required
               />
               <small>
                 {isImage
                   ? "同一批资产同时生成的任务数；建议先用 3，可在 1–8 之间调整。"
-                  : "独立视频任务可同时提交；连续依赖镜头仍按顺序执行。建议先用 3。"}
+                  : "视频 API 可设 1–200 路。只并行处理本批独立片段，实际并发以账号额度和服务商限制为准。"}
               </small>
             </label>
           ) : null}

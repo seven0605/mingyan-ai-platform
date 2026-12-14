@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -19,6 +20,8 @@ from urllib.request import Request, urlopen
 
 TUNNEL_URL_PATTERN = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 CONTENT_TYPES = {
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -87,7 +90,8 @@ class TemporaryAssetTunnel:
                 error=self._error,
             )
 
-    def start_local(self, project_id: str, files: Mapping[str, Path]) -> dict[str, str]:
+    @staticmethod
+    def _validate(files: Mapping[str, Path]) -> dict[str, Path]:
         if not files:
             raise ValueError("没有可公开的参考素材")
         resolved_files: dict[str, Path] = {}
@@ -97,15 +101,54 @@ class TemporaryAssetTunnel:
                 raise ValueError("参考素材必须是本地 PNG、JPG 或 WEBP 图片")
             resolved_files[logical_id] = resolved
 
+        return resolved_files
+
+    def _replace_routes(self, files: Mapping[str, Path]) -> None:
+        self._token = secrets.token_urlsafe(32)
+        self._routes = {}
+        self._route_keys = {}
+        for logical_id, file_path in files.items():
+            route_key = f"{secrets.token_urlsafe(18)}{file_path.suffix.lower()}"
+            self._routes[route_key] = file_path
+            self._route_keys[logical_id] = route_key
+
+    def publish(self, project_id: str, files: Mapping[str, Path]) -> dict[str, str]:
+        """Rotate the allowlist on a dedicated film connection, invalidating old URLs."""
+        resolved_files = self._validate(files)
+        with self._lock:
+            if self._project_id != project_id or not self.status().running:
+                raise RuntimeError("本批参考图通道已断开，请在任务中心恢复")
+            self._replace_routes(resolved_files)
+            return self._urls_for_root(self._public_url)
+
+    def attach(self, project_id: str, task: str, files: Mapping[str, Path]) -> dict[str,str]:
+        resolved = self._validate(files)
+        with self._lock:
+            if project_id != self._project_id or not self.status().running:
+                raise RuntimeError("本批参考素材通道已断开")
+            if any(k.startswith(task + "/") for k in self._route_keys):
+                raise ValueError("任务已发布")
+            result = {}
+            for key, path in resolved.items():
+                route = secrets.token_urlsafe(24) + path.suffix.lower()
+                self._routes[route] = path
+                self._route_keys[task + "/" + key] = route
+                result[key] = f"{self._public_url}/media/{self._token}/{route}"
+            return result
+
+    def detach(self, project_id: str, task: str) -> None:
+        with self._lock:
+            if project_id != self._project_id:
+                return
+            for key in list(self._route_keys):
+                if key.startswith(task + "/"):
+                    self._routes.pop(self._route_keys.pop(key), None)
+
+    def start_local(self, project_id: str, files: Mapping[str, Path]) -> dict[str, str]:
+        resolved_files = self._validate(files)
         with self._lock:
             self._stop_unlocked()
-            self._token = secrets.token_urlsafe(32)
-            self._routes = {}
-            self._route_keys = {}
-            for logical_id, file_path in resolved_files.items():
-                route_key = f"{secrets.token_urlsafe(18)}{file_path.suffix.lower()}"
-                self._routes[route_key] = file_path
-                self._route_keys[logical_id] = route_key
+            self._replace_routes(resolved_files)
             self._project_id = project_id
             self._error = ""
             self._served_request_count = 0
@@ -213,7 +256,8 @@ class TemporaryAssetTunnel:
                 + (f"（{last_error}）" if last_error else "")
             )
 
-        for logical_id, url in list(urls.items())[1:]:
+        def verify_remaining(item: tuple[str, str]) -> None:
+            logical_id, url = item
             try:
                 self._verify_url(url, min(10, max(1, deadline - time.monotonic())))
             except (HTTPError, URLError, OSError, TimeoutError) as error:
@@ -221,6 +265,12 @@ class TemporaryAssetTunnel:
                     f"临时公网通道中的参考素材 {logical_id} 无法访问"
                     f"（{type(error).__name__}）"
                 ) from error
+
+        # Probe the first URL for tunnel readiness, then check the rest in a
+        # small pool independent of the number of concurrent renders.
+        if len(urls) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(urls)-1)) as pool:
+                list(pool.map(verify_remaining, list(urls.items())[1:]))
 
     @staticmethod
     def _verify_url(url: str, timeout_seconds: float) -> None:
@@ -253,6 +303,11 @@ class TemporaryAssetTunnel:
                     if self._process and self._process.poll() is not None:
                         break
                 continue
+            if "status 429" in line or "429 Too Many Requests" in line:
+                with self._lock:
+                    self._error = "参考图临时通道被限流（429），请稍后再试"
+                    self._stop_unlocked(preserve_error=True)
+                raise RuntimeError(self._error)
             if match := TUNNEL_URL_PATTERN.search(line):
                 public_url = match.group(0)
             if "Registered tunnel connection" in line:

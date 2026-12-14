@@ -1,3 +1,4 @@
+import { EpisodeDownloads } from "./EpisodeDownloads";
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Download, Film, RefreshCw } from "lucide-react";
 import { getLocalExportBatches, getLocalExports, retryLocalExport, startLocalExport } from "../lib/api";
@@ -76,6 +77,7 @@ export function ExportWorkspace({ project, onBack, onOpenVideo }: {
           <progress max={item.stepCount} value={item.completedSteps} aria-label="本地导出处理进度" />
           {item.error ? <p className="local-export-error">{item.error}</p> : null}
           {item.downloadUrl && item.result ? <><p>{item.result.durationSeconds.toFixed(2)}秒 · {item.result.width}×{item.result.height}</p><video controls preload="metadata" src={item.downloadUrl} /><a className="button primary" href={item.downloadUrl + "?download=true"}><Download size={16} /> 下载 MP4 成片</a></> : null}
+          <EpisodeDownloads item={item} />
           {item.status === "failed" || item.status === "interrupted" ? <button className="button secondary" disabled={busy || active} onClick={() => void start(item.batchId, item.id)}>重试本地导出（免费）</button> : null}
         </article>)}
       </section>
