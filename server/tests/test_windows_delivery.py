@@ -11,6 +11,7 @@ import time
 from uuid import uuid4
 import zipfile
 
+import certifi
 import httpx
 import pytest
 
@@ -75,6 +76,23 @@ def test_windows_packaging_and_non_recursive_uninstall(tmp_path):
 def test_disallowed_windows_names(name):
     with pytest.raises(ValueError):
         payload.checked_name(name)
+
+
+def test_windows_payload_trusts_only_the_installed_ca_bundle(tmp_path):
+    portable, source = synthetic_package(tmp_path)
+    name = '_internal/certifi/cacert.pem'
+    bundle = portable / name
+    bundle.parent.mkdir()
+    bundle.write_bytes(Path(certifi.where()).read_bytes())
+    assert payload.inventory(portable, source, 'offline')[name] == bundle
+    extra = bundle.with_name('other.pem')
+    extra.write_bytes(bundle.read_bytes())
+    with pytest.raises(ValueError, match='disallowed'):
+        payload.inventory(portable, source, 'offline')
+    extra.unlink()
+    bundle.write_bytes(bundle.read_bytes() + b'unexpected data')
+    with pytest.raises(ValueError, match='CA bundle'):
+        payload.inventory(portable, source, 'offline')
 
 
 def test_unexpected_runtime_and_wrong_build_block_packaging(tmp_path):

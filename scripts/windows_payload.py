@@ -9,6 +9,8 @@ import re
 import stat
 import zipfile
 
+import certifi
+
 from server.windows_paths import valid_component
 
 
@@ -43,7 +45,13 @@ def entries(root):
         if stat.S_ISLNK(meta.st_mode) or getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError(f'Unexpected link: {path.name}')
         if path != root:
-            name = checked_name(path.relative_to(root).as_posix())
+            name = path.relative_to(root).as_posix()
+            # PyInstaller bundles httpx's public trust store. Keep all other PEMs blocked.
+            if name == '_internal/certifi/cacert.pem':
+                if not stat.S_ISREG(meta.st_mode) or digest(path) != digest(Path(certifi.where())):
+                    raise ValueError('Unexpected certifi CA bundle')
+            else:
+                checked_name(name)
             if name.casefold() in seen:
                 raise ValueError(f'Windows path collision: {name}')
             seen.add(name.casefold())
