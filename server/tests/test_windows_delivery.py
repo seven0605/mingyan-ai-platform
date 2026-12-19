@@ -211,6 +211,7 @@ def test_windows_launcher_source_restart_and_review(tmp_path, monkeypatch):
                         assert client.get(path+'/assets').json() is None
                     sync=client.get('/api/sync/status')
                     assert sync.status_code==200 and 'apiKey' not in sync.text and 'baseUrl' not in sync.text
+                    assert sync.json()['enabled'] is False
                     for path in ['operator/session','settings/text-model','settings/image-model','settings/video-model']:
                         forbidden=client.get('/api/'+path)
                         assert forbidden.status_code==403 and forbidden.headers['Cache-Control']=='no-store'

@@ -177,12 +177,17 @@ try {
     Assert-Equal $Review.steps[0].note $Project.title "Director notes crossed project boundaries."
   }
   $Checks.Add("restart persistence of sources, director checkpoints and notes")
-  foreach ($Path in @("/api/operator/session", "/api/sync/status", "/api/settings/video-model", "/api/settings/text-model", "/api/settings/image-model")) {
+  $Sync = Invoke-LocalApi -Path "/api/sync/status"
+  Assert-Equal $Sync.enabled $false "A fresh installation inherited sync settings."
+  if ($Sync.PSObject.Properties.Name -contains "apiKey" -or $Sync.PSObject.Properties.Name -contains "baseUrl") {
+    throw "Sync status exposed model configuration."
+  }
+  foreach ($Path in @("/api/operator/session", "/api/settings/video-model", "/api/settings/text-model", "/api/settings/image-model")) {
     $Forbidden = Invoke-LocalResponse -Uri ($BaseUrl + $Path)
     Assert-Equal $Forbidden.StatusCode 403 "Expected owner-only access at $Path."
     Assert-Equal ($Forbidden.Headers["Cache-Control"]) "no-store" "Private response may be cached."
   }
-  $Checks.Add("user build denies private configuration and sync access")
+  $Checks.Add("user build exposes sync status and denies private model configuration")
   $Ports = @($Port)
   foreach ($Edition in @("studio", "classic")) {
     $Canvas = Invoke-LocalApi -Path "/api/creative-canvas/$Edition"
