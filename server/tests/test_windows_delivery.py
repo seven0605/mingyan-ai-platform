@@ -84,7 +84,11 @@ def test_windows_payload_trusts_only_the_installed_ca_bundle(tmp_path):
     bundle = portable / name
     bundle.parent.mkdir()
     bundle.write_bytes(Path(certifi.where()).read_bytes())
-    assert payload.inventory(portable, source, 'offline')[name] == bundle
+    archive, uninstall = tmp_path / 'portable.zip', tmp_path / 'files.nsh'
+    payload.package(portable, source, 'offline', archive, uninstall)
+    assert name.replace('/', '\\') in uninstall.read_text('utf-8-sig')
+    with zipfile.ZipFile(archive) as z:
+        assert z.read('MingyanAI/' + name) == bundle.read_bytes()
     extra = bundle.with_name('other.pem')
     extra.write_bytes(bundle.read_bytes())
     with pytest.raises(ValueError, match='disallowed'):

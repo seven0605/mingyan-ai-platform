@@ -1,8 +1,17 @@
+import socket
+
 import httpx
 import pytest
 from fastapi import HTTPException
 
 from server import creative_canvas as canvas
+
+
+def test_canvas_startup_without_reverse_dns(monkeypatch):
+    monkeypatch.setattr(socket, "getfqdn", lambda *_: pytest.fail("Unexpected reverse DNS lookup"))
+    with canvas.LoopbackHTTPServer(("127.0.0.1", 0), canvas.EditorHandler) as server:
+        assert server.server_name == "127.0.0.1"
+        assert server.server_port == server.socket.getsockname()[1] > 0
 
 
 def test_local_canvas_editions(monkeypatch):

@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 from pathlib import Path
+from socketserver import TCPServer
 from threading import Lock, Thread
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile, BadZipFile
@@ -12,6 +13,14 @@ from server.canvas_mcp import Bridge
 
 PORTS = {"studio": 18631, "classic": 18632}
 BUNDLE = Path(__file__).with_name("canvas") / "editor.zip"
+
+
+class LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # The canvas only uses a numeric loopback origin. HTTPServer's reverse
+        # DNS lookup can otherwise block startup on machines with slow DNS.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class EditorHandler(BaseHTTPRequestHandler):
@@ -150,7 +159,7 @@ class CanvasHost:
                     raise HTTPException(503, "画布资源不完整，请检查安装包") from exc
                 port = PORTS[edition]
                 try:
-                    server = ThreadingHTTPServer(("127.0.0.1", port), EditorHandler)
+                    server = LoopbackHTTPServer(("127.0.0.1", port), EditorHandler)
                 except OSError as exc:
                     archive.close()
                     raise HTTPException(503, f"画布端口 {port} 不可用，请关闭重复的明琰实例后重试") from exc

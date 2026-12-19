@@ -28,7 +28,12 @@ PRIVATE = {'asset-library.json', 'sync-device.json', 'local_test_entry.py', 'cre
 EXE = 'MingyanAI.exe'
 
 
-def checked_name(name):
+def checked_name(name, path=None):
+    # PyInstaller bundles httpx's public trust store. Keep all other PEMs blocked.
+    if name == '_internal/certifi/cacert.pem' and path is not None:
+        if not stat.S_ISREG(path.lstat().st_mode) or digest(path) != digest(Path(certifi.where())):
+            raise ValueError('Unexpected certifi CA bundle')
+        return name
     for part in name.split('/'):
         if (not valid_component(part) or '$' in part
                 or part.casefold() in PRIVATE or part.lower().startswith('.env.')
@@ -45,13 +50,7 @@ def entries(root):
         if stat.S_ISLNK(meta.st_mode) or getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError(f'Unexpected link: {path.name}')
         if path != root:
-            name = path.relative_to(root).as_posix()
-            # PyInstaller bundles httpx's public trust store. Keep all other PEMs blocked.
-            if name == '_internal/certifi/cacert.pem':
-                if not stat.S_ISREG(meta.st_mode) or digest(path) != digest(Path(certifi.where())):
-                    raise ValueError('Unexpected certifi CA bundle')
-            else:
-                checked_name(name)
+            name = checked_name(path.relative_to(root).as_posix(), path)
             if name.casefold() in seen:
                 raise ValueError(f'Windows path collision: {name}')
             seen.add(name.casefold())
@@ -119,7 +118,7 @@ def uninstall_list(files, destination):
     # No recursive deletion. Preserve files the user added, even under _internal.
     directories, lines = set(), []
     for name in sorted(files):
-        name = checked_name(name)
+        name = checked_name(name, files[name])
         if name == EXE:
             continue  # The uninstaller checks for a running EXE before deleting anything else.
         parts = name.split('/')
