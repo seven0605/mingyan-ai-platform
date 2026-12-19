@@ -7,6 +7,7 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException
+from server import project_media
 from server.video_submission import submission_fingerprint
 
 
@@ -22,13 +23,9 @@ def media_file(data_dir, project_id, job_id, terminal=False):
         UUID(project_id);UUID(job_id)
     except (ValueError,TypeError):
         raise HTTPException(409,'续做来源编号无效')
-    base=(Path(data_dir)/'generated'/project_id).resolve()
-    # Refuse a whole-project symlink as well as per-file cross-project links.
-    expected=Path(data_dir).resolve()/'generated'/project_id
-    if base!=expected:
-        raise HTTPException(409,'续做素材路径不属于本项目')
+    base=Path(data_dir)/'generated'/project_id
     path=base/'videos'/(job_id+('-last-frame.png' if terminal else '.mp4'))
-    if not path.resolve().is_relative_to(base) or not path.is_file():
+    if not project_media.size(path, base):
         raise HTTPException(409,'已完成片段或终帧缺失，不能直接续做')
     return path
 
@@ -42,7 +39,7 @@ def digest(path):
 
 
 def source_context(connection,project_id,source_batch_id,items,storyboard_version,asset_version,data_dir):
-    rows=connection.execute('SELECT * FROM video_generation_jobs WHERE project_id=? AND batch_id=? ORDER BY created_at,id',
+    rows=connection.execute('SELECT * FROM video_generation_jobs WHERE project_id=? AND batch_id=? ORDER BY created_at, rowid',
                             (project_id,source_batch_id)).fetchall()
     if not rows or any(row['backend']!='comfyui' or row['status']!='completed' for row in rows):
         raise HTTPException(409,'续做来源必须是本项目已经完成的H3片段')

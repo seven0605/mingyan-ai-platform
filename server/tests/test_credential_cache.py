@@ -4,6 +4,7 @@ from threading import Event
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 from keyring.errors import KeyringError
 
 from server.app import create_app
@@ -78,9 +79,9 @@ def test_settings_refreshes_do_not_repeat_denied_keychain_prompts_and_test_can_r
             lambda request: network.append(request) or httpx.Response(200, json={})))
     with TestClient(app) as client:
         # Saving only addresses/model IDs must not repeatedly invoke keychain.
-        assert client.put('/api/settings/text-model', json={'baseUrl': 'https://synthetic.invalid', 'model': 'test-model'}).status_code == 503
-        for _ in range(5): assert client.get('/api/settings/text-model').status_code == 503
+        assert client.put('/api/settings/text-model', headers=owner_headers(client), json={'baseUrl': 'https://synthetic.invalid', 'model': 'test-model'}).status_code == 503
+        for _ in range(5): assert client.get('/api/settings/text-model', headers=owner_headers(client)).status_code == 503
         assert calls == ['text-model-api-key']
-        assert client.post('/api/settings/text-model/test').status_code == 503
+        assert client.post('/api/settings/text-model/test', headers=owner_headers(client)).status_code == 503
         assert calls == ['text-model-api-key', 'text-model-api-key']
         assert network == []

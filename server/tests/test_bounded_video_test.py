@@ -18,7 +18,7 @@ def test_two_clip_replacement_creates_only_two_jobs_chains_them_and_deduplicates
         jobs=result.json();assert len(jobs)==2 and all(j['title'].startswith('效果测试 · ') for j in jobs)
         expected=sorted(plan['items'],key=lambda i:(i['episodeNumber'],i['groupIndex']))[:2]
         with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:
-            rows=db.execute('select plan_item_id,reference_assets from video_generation_jobs where batch_id=? order by created_at,id',(jobs[0]['batchId'],)).fetchall()
+            rows=db.execute('select plan_item_id,reference_assets from video_generation_jobs where batch_id=? order by created_at, rowid',(jobs[0]['batchId'],)).fetchall()
             assert [row[0] for row in rows]==[item['id'] for item in expected]
             assert not any(ref.get('role')=='continuity' for ref in json.loads(rows[0][1]))
             if expected[0]['sceneIndex']==expected[1]['sceneIndex'] and expected[0]['episodeNumber']==expected[1]['episodeNumber']:

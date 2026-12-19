@@ -1,0 +1,62 @@
+.ml-page{max-width:1740px;width:94%;margin:0 auto;padding:34px 0 64px;container:media-grid / inline-size}
+.ml-page header,.ml-bar,.ml-tools,.ml-filters,.ml-search,.ml-pager,.ml-preview footer{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ml-page header,.ml-bar{justify-content:space-between;gap:16px}
+.ml-page h1,.ml-page h2,.ml-page p{margin:0}
+.ml-page h1{font-size:30px;line-height:1.3}
+.ml-page header>div:first-child{min-width:0;flex:1 1 240px}
+.ml-page header p,.ml-preview header span,.ml-page .ml-info,.ml-empty p{color:#b0b4c8;font-size:14px;line-height:1.6;overflow-wrap:anywhere;margin-top:6px}
+.ml-page button,.ml-preview a{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid #353746;border-radius:9px;background:#1a1b26;min-height:38px;padding:7px 12px;color:#e6e7f8;font-size:14px;cursor:pointer;text-decoration:none}
+.ml-page button:disabled{opacity:.5;cursor:default}
+.ml-page button:enabled:hover,.ml-preview a:hover{border-color:#8980d9;background:#242536}
+.ml-page button:focus-visible,.ml-preview a:focus-visible,.ml-search:focus-within{outline:2px solid #aea3ff;outline-offset:2px}
+.ml-bar{margin:26px 0 20px}
+.ml-filters{gap:6px}
+.ml-filters button{background:transparent;border-color:transparent;padding:7px 10px;color:#b6b9cc}
+.ml-filters button[aria-pressed=true]{background:#292747;border-color:#5e589e;color:#edeaff}
+.ml-filters button span{font-size:12px;opacity:.8}
+.ml-search{border-radius:9px;border:1px solid #343645;background:#14151f;padding:0 12px;color:#a8aac1;flex-wrap:nowrap}
+.ml-search input{height:38px;background:none;color:white;outline:none;border:none;min-width:0;flex:1;font-size:14px}
+.ml-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(256px,100%),1fr));gap:18px}
+.ml-page .ml-card{display:block;overflow:hidden;min-width:0;padding:0;border-color:#292b39;border-radius:14px;text-align:left;background:#161720}
+.ml-frame{display:grid;place-items:center;position:relative;aspect-ratio:16/9;background:linear-gradient(140deg,#2a2d48,#141625);color:#abaee1}
+.ml-voice{background:linear-gradient(125deg,#1a3b3a,#10222f);color:#89dac9}
+.ml-frame img{position:absolute;width:100%;height:100%;inset:0;object-fit:cover}
+.ml-badge,.ml-main,.ml-play{position:absolute;border-radius:6px;background:#0b0d17de;padding:4px 8px;color:#f1f2fa;font-size:12px}
+.ml-badge{left:11px;bottom:10px}
+.ml-main{top:10px;right:11px;color:#bef5d9}
+.ml-play{display:grid;place-items:center;border-radius:50%;width:42px;height:42px}
+.ml-meta{display:grid;padding:14px;gap:6px}
+.ml-meta strong,.ml-meta>span>span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.ml-meta>span{display:flex;justify-content:space-between;align-items:center;gap:8px;color:#acaec3;font-size:13px}
+.ml-meta small{flex:none;font-size:12px}
+.ml-page .ml-warn,.ml-page [role=alert]{color:#ffc698;overflow-wrap:anywhere}
+.ml-page>.ml-warn{margin-top:16px}
+.ml-empty{padding:10vh 12px;display:grid;text-align:center;gap:14px;justify-items:center;color:#c3c6da}
+.ml-pager{margin-top:22px;justify-content:center}
+.ml-preview{color:var(--text);background:#13141e;border:1px solid #414454;border-radius:16px;width:min(980px,94vw);max-height:94dvh;overscroll-behavior:contain;margin:auto;padding:18px}
+.ml-preview::backdrop{background:#05060ce0;backdrop-filter:blur(8px)}
+.ml-preview header{flex-wrap:nowrap}
+.ml-preview h2{font-size:18px;overflow-wrap:anywhere}
+.ml-preview .ml-player{margin-top:12px;display:grid;place-items:center;background:#08090e;border-radius:10px;min-height:148px;overflow:hidden}
+.ml-player :is(video,img){width:100%;height:auto;max-height:58dvh;object-fit:contain}
+.ml-player audio{width:min(480px,85%)}
+.ml-player p{padding:20px}
+.ml-preview footer{margin-top:14px}
+.ml-preview a{margin-left:auto;background:#6356ce}
+@container media-grid (max-width:720px){
+  .ml-search{width:100%}
+  .ml-bar{margin-top:16px;gap:10px}
+  .ml-filters button{font-size:13px;padding:6px}
+  .ml-page h1{font-size:23px}
+  .ml-cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .ml-meta{padding:10px}
+  .ml-meta>span{display:grid;gap:4px}
+  .ml-frame{aspect-ratio:4/3}
+  .ml-preview{padding:12px}
+  .ml-preview footer{gap:6px}
+  .ml-preview footer :is(button,a){padding:7px;font-size:12px}
+}
+
+.ml-meta time{font-size:12px;color:#acb1c4;font-variant-numeric:tabular-nums}
+.ml-page .ml-card{align-self:start;scroll-margin-top:18px}
+.ml-card:has(.ml-meta time) .ml-meta{gap:4px}

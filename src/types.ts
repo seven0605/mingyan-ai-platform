@@ -1,9 +1,13 @@
 export type PageId =
   | "film"
+  | "director"
   | "canvas"
   | "workspace"
+  | "projects"
+  | "overview"
   | "source"
   | "storyboard"
+  | "skills"
   | "assets"
   | "video"
   | "prompts"
@@ -253,6 +257,8 @@ export interface StoryboardSegment {
 }
 
 export interface StoryboardGroup {
+  takeSkill?:import("./lib/directorSkills").Skill;
+  authoredAssetIds?:string[] | null;
   index: number;
   sceneIndex: number;
   startSeconds: number;
@@ -278,6 +284,11 @@ export interface StoryboardGroup {
 }
 
 export interface Storyboard {
+  segmentationVersion?: "semantic-v2"|"legacy-fixed-v1";
+  contentVersion: string;
+  editedPromptIndices?: number[];
+  directorSkill?: {id:string; name:string; version:string; builtin:boolean} | null;
+  manuallyEdited?: boolean;
   projectId: string;
   model: string;
   targetModel: StoryboardTargetModel;
@@ -416,7 +427,29 @@ export interface VideoPlanAssetReference {
   identityMasterUrl: string;
 }
 
+export interface VideoClipPreview {
+  ids:string[];
+  seconds:number;
+  priceFen:number;
+  prompt:string;
+  slots:{
+    slot:string; name:string; label:string; ids:string[];
+    image?:{reference:number; option:number; master:boolean};
+  }[];
+}
+export interface VideoQuote {
+  quoteVersion:string;
+  firstTest?:VideoClipPreview & {itemId:string; quoteVersion:string};
+  clips:VideoClipPreview[];
+  model:string;
+  template:string;
+  library?:{total:number; missing:number; voices:number; automatic?:boolean}|null;
+}
+
 export interface VideoProductionPlanItem {
+  manualPrompt?:boolean;
+  skillDirected?:boolean;
+  authored?:boolean;
   id: string;
   episodeNumber: number;
   episodeTitle: string;
@@ -432,7 +465,32 @@ export interface VideoProductionPlanItem {
   ready: boolean;
 }
 
+export type EpisodeFocus = Pick<Storyboard,"projectId"|"episodeNumber"|"contentVersion">;
+export type OpenEpisode = (page:"storyboard"|"assets"|"video", focus:EpisodeFocus)=>void;
+
+export type VideoAssetIssue = Pick<VideoPlanAssetReference,"assetId"|"name"|"kind"> & {
+  code:"unconfirmed"|"noImage"|"missingFile"|"missingMaster"|"noState"|"invalidState";
+  message:string;
+};
+
+export interface VideoSegment {
+  ids:string[];
+  seconds:number;
+  priceFen:number|null;
+}
+
 export interface VideoProductionPlan {
+  segments?:VideoSegment[];
+  sourceNotes?:Record<string,string[]>;
+  assetIssues?:Record<string,VideoAssetIssue[]>;
+  episodeVersions: Record<number,string>;
+  episodeFocus?:EpisodeFocus;
+  promptSources:Record<string,{text:string; skill:string; local:boolean; edited:boolean}>;
+  legacyEpisodeNumbers?:number[];
+  unavailableImages?: Record<string,Record<string,string>>;
+  h3BlockedStarts?: string[];
+  directorRevision?:number | null;
+  directorAudio?:boolean;
   batchItemIds: string[];
   batchIssue: string;
   batchSubmitted: boolean;
@@ -457,7 +515,7 @@ export interface VideoProductionPlan {
 }
 
 export interface AssetTunnelStatus {
-  provider: "cloudflare-quick-tunnel";
+  provider: "cloudflare-quick-tunnel" | "asset-library";
   installed: boolean;
   running: boolean;
   projectId: string | null;
@@ -470,6 +528,7 @@ export interface AssetTunnelStatus {
 export type ProjectTaskStatus = "queued" | "running" | "completed" | "failed" | "interrupted";
 
 export interface ProjectTask {
+  recoveryBlock?: "" | "unknown" | "refund" | "predecessor" | "history";
   holdReason?: string;
   id: string;
   projectId: string;
@@ -514,6 +573,7 @@ export interface EpisodeContinuity {
   unresolvedThreads: string[];
 }
 export interface LongformSettings {
+  sourceKind?: "novel" | "script";
   generationMode?: "detailed" | "direct";
   workflow?: "whole-book" | "chapter-batches";
   chaptersPerBatch?: number;
@@ -529,6 +589,11 @@ export interface EvidenceAsset {
   kind: AssetKind; name: string; state: string; evidence: string[];
 }
 export interface EvidenceReview {
+  deferred?: boolean;
+  importPreview?: { characters: number; assets: number; heldCharacters: number; heldAssets: number };
+  canNormalizeQuotes?: boolean;
+  normalizedCount?: number;
+  suggestion?: { category: "characters" | "assets"; index: number; quoteIndex: number; text: string };
   reviewId: string; reviewVersion: number; charactersOnly: boolean; assetsOnly?: boolean;
   chunk: { index: number; title: string }; source: string;
   data: { characters: EvidenceCharacter[]; assets?: EvidenceAsset[] };
@@ -543,6 +608,7 @@ export interface LongformRun {
   bibleProgress?: { completed: number; total: number } | null;
   pendingReview?: EvidenceReview | null;
   pendingReviewCount?: number;
+  reviewQueue?: { reviewId: string; title: string; index: number; characters: number; assets: number }[];
   chapterStart?: number; chapterEnd?: number; totalSourceChapters?: number; episodeOffset?: number;
   characterBatches?: number; characterNames?: number; characterFindings?: number;
   runId: string;
@@ -582,6 +648,7 @@ export interface BatchAssetList {
 }
 
 export interface AssetAutomation {
+  assetIds: string[];
   id?: string; projectId: string; status: "preparing" | "generating" | "completed" | "failed" | "interrupted" | "paused";
   total: number; prepared: number; completed: number; existingKept: number; failed: number; running: number; queued: number;
   error: string; pauseRequested?: boolean; updatedAt?: string; batchId?: string;

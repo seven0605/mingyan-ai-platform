@@ -17,7 +17,7 @@ let patched = false;
 await build({
   envDir: false, configLoader: 'runner', base: '/', logLevel: 'warn',
   build: {outDir, sourcemap:false},
-  plugins: [(await import(pathToFileURL(resolve(bridge,"../shared-build.mjs")))).sharedPlugin(edition), {
+  plugins: [(await import(pathToFileURL(resolve(bridge,"../closed-build.mjs")))).closedPlugin(edition),\n    (await import(pathToFileURL(resolve(bridge,"../shared-build.mjs")))).sharedPlugin(edition), {
     name: 'bundled-director', enforce: 'pre',
     async transform(code, id) {
       if (edition === 'studio' && (id.endsWith('/app-sidebar.tsx') || id.endsWith('/builtin-application-actions.tsx'))) {

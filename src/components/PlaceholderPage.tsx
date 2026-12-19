@@ -15,7 +15,7 @@ export function PlaceholderPage({ title, onBack }: PlaceholderPageProps) {
       <p>该模块已纳入产品架构，将在后续里程碑中逐步实现。</p>
       <button className="button secondary" type="button" onClick={onBack}>
         <ArrowLeft size={17} />
-        返回创作空间
+        返回首页
       </button>
     </main>
   );

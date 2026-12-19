@@ -1,0 +1,39 @@
+.board-ai dialog.bdt {
+  color:#e8e9f3;background:#171822;border:1px solid #46475f;border-radius:16px;
+  padding:22px;width:min(1080px,95vw);max-height:92dvh;overflow:auto;overscroll-behavior:contain;
+  box-shadow:0 22px 95px #0009;scrollbar-width:thin
+}
+.bdt::backdrop {background:#06070ec9;backdrop-filter:blur(5px)}
+.bdt[open] {display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.bdt-bar {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.bdt-bar h3 {margin:0 auto 0 0;font-size:17px}
+.bdt-bar select {margin-right:auto}
+.bdt-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr));gap:12px}
+.bdt-grid article {display:flex;flex-direction:column;min-width:0;background:#11121b;border:1px solid #41415e;border-radius:10px}
+.bdt-grid article>div {display:flex;align-items:center;justify-content:space-between;padding:12px 15px;font-size:13px;color:#b5acff}
+.bdt-grid article>p {padding:0 15px 8px;color:#aaa9c5}
+.bdt-grid .bdt-current {border-color:#38655e}
+.bdt-grid .bdt-current>div {color:#96dac5}
+.bdt-grid article>section {white-space:pre-wrap;line-height:1.8;max-height:39dvh;overflow:auto;border-top:1px solid #2e3042;padding:14px 15px;scrollbar-width:thin}
+.bdt h4 {font-size:13px;color:#c0b9f5;margin:8px 0 4px}
+.bdt textarea {resize:vertical;border:1px solid #414358;background:#10111a;color:#e6e6ef;line-height:1.65;padding:10px;border-radius:8px;font:inherit}
+.bdt p[role=status] {color:#94d9be}
+.bdv-view .bdv-group-title button.bdv-takes {color:#bfbbff}
+.bdv-groups small em {font-style:normal;color:#a7ddcb;margin-left:4px}
+@media(max-width:640px) {
+  .board-ai dialog.bdt {padding:14px;max-height:95dvh}
+  .bdt-grid article>section {max-height:25dvh}
+  .bdt .bdt-bar>.primary {width:100%}
+}
+.bdt-grid .bdt-current>p.bdt-origin {color:#91d9c2}
+.bdt-grid article>p.bdt-origin {color:#c7bfff;font-weight:600}
+.bdt-rule {display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;background:#202134;border:1px solid #373951;border-radius:10px;padding:12px}
+.bdt-rule strong {font-size:13px;margin-right:auto}
+.board-ai .bdt-rule label {flex:1 1 250px;color:#cac5fa}
+.board-ai .bdt-rule select {width:100%;color:#eeeefe}
+.board-ai .bdt-rule p {flex:1 1 310px}
+.bdt-grid article>div,.bdt-rule,.bdt-rule>* {min-width:0;overflow-wrap:anywhere}
+@media(max-width:640px){
+  .board-ai .bdt-rule .button {width:100%}
+  .board-ai .bdt-bar select {width:100%}
+}

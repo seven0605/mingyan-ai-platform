@@ -1,0 +1,22 @@
+.vs-pick{margin:14px 0;padding:16px 18px;background:#161822;border:1px solid #3c3d51;border-radius:12px;font-size:13px;color:#b9bdcf;line-height:1.55;min-width:0}
+.vs-pick header,.vs-card span{display:flex;align-items:center;gap:8px}
+.vs-pick header{flex-wrap:wrap}
+.vs-pick header strong{font-size:16px;color:#f2f3fa;margin-right:6px}
+.vs-pick header span{margin-right:auto;color:#cfcaff;font-weight:600;font-variant-numeric:tabular-nums}
+.vs-pick button{font:inherit;cursor:pointer;background:#232534;color:#e4e3fa;border:1px solid #47495e;border-radius:7px;padding:6px 11px}
+.vs-pick button:disabled{opacity:.5;cursor:default}
+.vs-pick button:hover:not(:disabled),.vs-card:hover{border-color:#948afb;background:#2a2843}
+.vs-pick p{margin:6px 0 12px}
+.vs-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(184px,100%),1fr));gap:10px;max-height:320px;overflow:auto;padding:2px}
+.vs-card{background:#10121c;border:1px solid #404354;border-radius:9px;min-width:0;max-width:380px;display:flex;flex-direction:column}
+.vs-card[data-picked=true]{background:#24233e;border-color:#887bff}
+.vs-card[data-partial=true]{border-color:#cab7ff;border-style:dashed}
+.vs-card label{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:11px 12px 9px;cursor:pointer}
+.vs-card input{cursor:pointer;width:17px;height:17px;margin:0;accent-color:#8d7aff;color-scheme:dark}
+.vs-card b{color:#f2f1fc;font-size:14px}
+.vs-card em{margin-left:auto;color:#dddcf0;font-style:normal;white-space:nowrap}
+.vs-card small{font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-height:18px}
+.vs-card small[data-warn=true]{color:#ffcb9e}
+.vs-card button{margin:auto 10px 10px;padding:4px;background:#ffffff08;border-color:#ffffff24;color:#d7d2ff}
+.vs-card:focus-within{outline:2px solid #aaa1ff}
+@media(max-width:560px){.vs-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.vs-pick{padding:10px}.vs-pick header span{flex-basis:100%}.vs-card label{padding:9px}.vs-card span{flex-wrap:wrap;gap:5px}}

@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 import unicodedata
 from functools import lru_cache
+from typing import NamedTuple
 
-# Horizontal whitespace only: never swallow the next line or a chapter body.
+# Legacy matcher retained for old-scope regression fixtures only. Production uses chapter_index.
 CHAPTER_HEADING = re.compile(
     r"^[\ufeff \t\u3000]*(?:#{1,6}[ \t]+)?"
     r"(?P<title>(?:第[ \t\u3000]*[0-9０-９零〇一二三四五六七八九十百千万两]{1,16}"
@@ -16,62 +17,138 @@ CHAPTER_HEADING = re.compile(
 )
 
 
+# Match on a disposable view of one line. Never count normalized characters
+# when computing offsets, including for surrogate pairs and CRLF files.
+class Heading(NamedTuple):
+    title: str
+    start: int
+    end: int
+    kind: str
+
+_NUM = r"[0-9零〇一二三四五六七八九十百千万兩两壹贰貳叁參肆伍陆陸柒捌玖拾佰仟廿卅]{1,16}"
+_MARK = re.compile(
+    rf"(?:(?:正文\s*)?(?:第\s*)?{_NUM}\s*(?P<unit>[章节節回集幕场場话話卷部篇])"
+    rf"|(?P<special>楔子|序章|序言|前言|引子|番外(?:\s*{_NUM})?|尾声|尾聲|后记|後記|大结局|終章|终章|prologue|epilogue)"
+    rf"|(?P<english>chapter|chap|ch|episode|ep|scene|act|part|vol(?:ume)?)\.?\s*[-:#]?\s*(?:\d{{1,8}}|[ivxlcdm]{{1,10}})(?![a-z0-9]))",
+    re.I)
+# Weak headings require repeated structure. Do not split decimal numbers,
+# subtitle timestamps, or dialogue just because they contain punctuation.
+_NUMBERED = re.compile(rf"(?:{_NUM}|[ivxlcdm]{{1,8}}(?=[.、)]|$))(?:[、.．)】\]：:]\s*(?!\d)|[ \t]+|$)", re.I)
+_SCENE = re.compile(r"(?:\d+\s*[-.]\s*\d+\s+)?(?:INT\./EXT\.?|INT\.?|EXT\.?|内景|外景|內景|场景|場景)(?:[ :./-]|$)", re.I)
+_LINES = re.compile(r"[^\r\n\v\f\x85\u2028\u2029]+")
+_IGNORED = dict.fromkeys(map(ord, "\ufeff\u200b\u2060\u00ad\u200e\u200f"))
+_CONTENTS = re.compile(r"(?:目录|目錄|目次|Contents|Table of Contents)", re.I)
+
+
+def _visible(raw):
+    line = raw.translate(_IGNORED).strip()
+    # Emoji, book ornaments, markdown, borders, bullets and quoted headings.
+    pos = 0
+    while pos < len(line) and not line[pos].isalnum():
+        pos += 1
+    return unicodedata.normalize("NFKC", line[pos:]).rstrip("*# \t")
+
+
+def _heading(raw):
+    if len(raw) > 256:
+        return None
+    line = _visible(raw)
+    marker = _MARK.match(line)
+    if marker:
+        unit = marker['unit'] or ''
+        rest = line[marker.end():]
+        if rest and rest[0].isalnum():
+            if marker['special'] or len(rest) > 40 or re.search(r'[。！？!?，,；;]', rest):
+                return None
+            if re.match(r'的|里|中|时|時|提到|讲到|开始了|便|就', rest):
+                return None
+        if unit and not line.startswith(('第', '正文第')) and rest and rest[0].isalnum():
+            return None
+        if unit in ('部', '卷') or (marker['english'] or '').lower().startswith('vol'):
+            return 'volume'
+        if unit in ('幕','场','場') or (marker['english'] or '').lower() in ('scene','act'):
+            return 'scene'
+        return 'main'
+    if _SCENE.match(line) or re.match(r'^\d{1,4}\s*[-.]\s*\d{1,4}\s+\D',line):
+        return 'scene'
+    if re.match(r"^\d{1,2}:\d{2}(?:[.,:]\d+)?",line):
+        return None
+    if len(line) <= 60 and not re.search(r'[。！？!?；;，,]', line) and _NUMBERED.match(line):
+        return 'number'
+    if raw.lstrip().startswith(('# ', '## ', '### ', '#### ')) and line and not _CONTENTS.fullmatch(line):
+        return 'markdown'
+    return None
+
+
+def _headings(text):
+    marks = []
+    for match in _LINES.finditer(text):
+        if match.end()-match.start() > 256:
+            continue
+        raw = match.group()
+        kind = _heading(raw)
+        if kind:
+            # Keep the source spelling and width of titles for downstream references.
+            title = re.sub(r'^#{1,6}\s+', '', raw.translate(_IGNORED).strip())[:140]
+            marks.append(Heading(title, *match.span(), kind))
+    kinds = {m.kind for m in marks}
+    if 'main' in kinds:
+        return [m for m in marks if m.kind in ('main','volume')]
+    if 'scene' in kinds:
+        return [m for m in marks if m.kind == 'scene']
+    if "-->" in text and re.search(r"\d\d:\d\d[.,]\d{3}\s*-->\s*\d\d:", text):
+        # SRT / WebVTT indices are cues, not production chapters.
+        return []
+    for kind in ('number','markdown','volume'):
+        subset = [m for m in marks if m.kind == kind]
+        if len(subset) >= 2 or (subset and kind == 'volume'):
+            return subset
+    return []
+
+
 def _heading_key(title: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", title))
+    return re.sub(r'\s+', '', _visible(title)).casefold()
 
 
 def _narrative(text: str) -> bool:
-    """Headings, whitespace and TOC page numbers alone are not story content."""
-    lines = [line.strip() for line in text.splitlines()]
-    return any(line and not CHAPTER_HEADING.fullmatch(line)
-               and not re.fullmatch(r"[.．…·\d０-９\s\-—]+|目录|目次|Contents|Table of Contents|正文初稿", line, re.I)
-               for line in lines)
+    for match in _LINES.finditer(text):
+        line = match.group().strip()
+        if line and not re.fullmatch(r"[.．…·\d０-９\s\-—]+|目录|目錄|目次|Contents|Table of Contents|正文初稿", line, re.I):
+            return True
+    return False
 
 
 def chapter_index(text: str) -> list[dict]:
-    matches = list(CHAPTER_HEADING.finditer(text))
+    matches = _headings(text)
+    fallback = [{"index": 1, "title": "全文（未识别章节）", "start": 0, "end": len(text)}]
     if not matches:
-        return [{"index": 1, "title": "全文（未识别章节）", "start": 0, "end": len(text)}]
-    # A short/empty heading followed by the same heading with body text is a
-    # contents entry. Do not deduplicate real chapters that repeat across volumes.
-    bodies = [text[m.end():matches[i + 1].start() if i + 1 < len(matches) else len(text)]
-              for i, m in enumerate(matches)]
-    has_body = [_narrative(body) for body in bodies]
+        return fallback
+    has_body = [_narrative(text[m.end:matches[i+1].start if i+1 < len(matches) else len(text)])
+                for i,m in enumerate(matches)]
     later_body = set()
     keep = [True] * len(matches)
-    for i in range(len(matches) - 1, -1, -1):
-        key = _heading_key(matches[i].group('title'))
-        if not has_body[i] and key in later_body:
+    has_chapters = any(m.kind == 'main' for m in matches)
+    for i in range(len(matches)-1, -1, -1):
+        key = _heading_key(matches[i].title)
+        if (not has_body[i] and key in later_body) or (has_chapters and matches[i].kind == 'volume'):
             keep[i] = False
         if has_body[i]:
             later_body.add(key)
-    # Volumes group chapters; they are not themselves extra production chapters.
-    has_chapters = any(re.match(r'第.*[章节回]|[Cc][Hh][Aa][Pp][Tt][Ee][Rr]', m.group('title')) for m in matches)
-    for i, m in enumerate(matches):
-        if has_chapters and re.match(r'第[\s0-9０-９零〇一二三四五六七八九十百千万两]+[卷部]', m.group('title')):
-            keep[i] = False
-    # An explicit contents list can differ in punctuation/page numbers from the
-    # body headings. Until the first heading with prose, skip its empty entries.
-    contents = re.search(r'^\s*(?:目录|目次|Contents|Table of Contents)\s*$', text, re.M | re.I)
+    contents = next((m.end() for m in _LINES.finditer(text) if m.end()-m.start() < 60
+                     and _CONTENTS.fullmatch(_visible(m.group()))), None)
     if contents:
         for i, m in enumerate(matches):
-            if m.start() < contents.end():
+            if m.start < contents:
                 continue
             if has_body[i]:
                 break
             keep[i] = False
-    selected = [m for i, m in enumerate(matches) if keep[i]]
+    selected = [m for i,m in enumerate(matches) if keep[i]]
     if not selected:
-        return [{"index": 1, "title": "全文（未识别章节）", "start": 0, "end": len(text)}]
-    removed_contents = any(not keep[i] and not has_body[i]
-                           and not re.match(r'第.*[卷部]', m.group('title')) for i, m in enumerate(matches))
-    result = []
-    # Preserve preface text; it is not silently discarded when the first heading starts later.
-    for i, match in enumerate(selected):
-        result.append({"index": i + 1, "title": match.group("title").strip(),
-                       "start": 0 if i == 0 and not removed_contents else match.start(),
-                       "end": selected[i + 1].start() if i + 1 < len(selected) else len(text)})
-    return result
+        return fallback
+    removed_contents = any(not keep[i] and not has_body[i] and m.kind != 'volume' for i,m in enumerate(matches))
+    return [dict(index=i+1, title=m.title, start=0 if i == 0 and not removed_contents else m.start,
+                 end=selected[i+1].start if i+1 < len(selected) else len(text)) for i,m in enumerate(selected)]
 
 
 def recognized_chapter_count(text: str) -> int:
@@ -95,14 +172,17 @@ def source_scope_issue(text: str, state: dict) -> str | None:
     expected = chapters[first:first + count]
     saved = state.get('chapters', [])
     if expected and saved and list(expected) != [(c['start'], c['end']) for c in saved]:
-        return '旧任务把目录或卷标题当成正文，原文范围有误；旧稿已保留，请按正文重建本批。'
+        return '当前分章与旧任务的范围不同，请核对目录和章节。旧稿已保留，可按新范围重建本批。'
     return None
 
 
 def require_narrative(text: str):
-    matches = list(CHAPTER_HEADING.finditer(text))
-    spans = [text[m.end():matches[i + 1].start() if i + 1 < len(matches) else len(text)]
-             for i, m in enumerate(matches) if not re.match(r'第.*[卷部]', m.group('title'))]
+    matches = _headings(text)
+    spans = [text[m.end:matches[i+1].start if i+1 < len(matches) else len(text)]
+             for i,m in enumerate(matches) if m.kind != "volume"]
+    if matches and not spans:
+        spans = [text[m.end:matches[i+1].start if i+1 < len(matches) else len(text)]
+                 for i,m in enumerate(matches)]
     if not any(_narrative(span) for span in spans or [text]):
         raise ValueError('所选范围只有目录或章节标题，没有正文；未调用模型，请检查导入内容')
 

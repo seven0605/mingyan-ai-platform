@@ -16,7 +16,7 @@ def test_dimensions_units_and_shape_have_matching_prompt_and_request_frames():
         prompt=compile_auto_prompt(item,standard,False,ratio)
         assert f'画幅{ratio}' in prompt and '仅生成一张' in prompt and '不展示细节特写' in prompt
         cases.append(dict(item=item.model_dump(),standard=standard.model_dump()))
-    result=subprocess.run([shutil.which('node') or 'node','scripts/test-asset-compiler.cjs'],input=json.dumps(cases),text=True,capture_output=True,check=True,cwd=Path(__file__).resolve().parents[2])
+    result=subprocess.run([shutil.which('node') or 'node','scripts/test-asset-compiler.cjs'],input=json.dumps(cases),encoding='utf-8',capture_output=True,check=True,cwd=Path(__file__).resolve().parents[2])
     assert [x['ratio'] for x in json.loads(result.stdout)]==[x[2] for x in examples]
 
 

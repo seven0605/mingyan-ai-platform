@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import httpx
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 import pytest
 from pydantic import ValidationError
 
@@ -32,7 +33,7 @@ def app_for(data_dir: Path):
 def test_unconfigured_settings_do_not_read_keychain(tmp_path: Path) -> None:
     with TestClient(app_for(tmp_path)) as client:
         for kind in ['text', 'image', 'video']:
-            response = client.get(f'/api/settings/{kind}-model')
+            response = client.get(f'/api/settings/{kind}-model', headers=owner_headers(client))
             assert response.status_code == 200
             assert response.json()['configured'] is False
             assert response.json()['hasCredential'] is False

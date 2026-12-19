@@ -104,21 +104,30 @@ export function ApiSettings({
         setWorkflowJson(comfyUIVideoSettings?.workflowJson || "");
         setAllowInsecureTls(comfyUIVideoSettings?.allowInsecureTls ?? false);
       } else {
-        const preset = window.location.hash === "#api-video" && !videoSettings?.model
-          ? profiles.find(p => p.perClipFen > 0) : undefined;
-        setBaseUrl(videoSettings?.baseUrl || preset?.baseUrl || "");
-        setModel(videoSettings?.model || preset?.model || "");
+        setBaseUrl(videoSettings?.baseUrl || "");
+        setModel(videoSettings?.model || "");
         setConcurrency(videoSettings?.concurrency ?? 3);
       }
       return;
     }
     setBaseUrl(textSettings?.baseUrl || "");
     setModel(textSettings?.model || "");
-  }, [activeTab, comfyUIVideoSettings, imageSettings, isComfyVideo, textSettings, videoSettings, profiles]);
+  }, [activeTab, comfyUIVideoSettings, imageSettings, isComfyVideo, textSettings, videoSettings]);
 
   const hasCredential = "hasCredential" in (settings ?? {})
     ? Boolean((settings as TextModelSettings | ImageModelSettings | VideoModelSettings).hasCredential)
     : false;
+  const endpointChanged = !isComfyVideo && hasCredential &&
+    baseUrl.trim().replace(/\/+$/, "") !== settings?.baseUrl.replace(/\/+$/, "");
+  const reuseCredential = hasCredential && !endpointChanged;
+  function editAddress(address:string) {
+    if(baseUrl.trim().replace(/\/+$/, "") !== address.trim().replace(/\/+$/, "")){
+      setApiKey("");
+      setShowKey(false);
+    }
+    setBaseUrl(address);
+    setMessage(null);setTestResult(null);
+  }
   const hasUnsavedChanges = isComfyVideo
     ? Boolean(
       baseUrl.trim() !== comfyUIVideoSettings?.baseUrl
@@ -138,7 +147,7 @@ export function ApiSettings({
     : Boolean(
       baseUrl.trim()
         && model.trim()
-        && (hasCredential || apiKey.trim())
+        && (reuseCredential || apiKey.trim())
         && hasUnsavedChanges
         && !saving,
     );
@@ -241,11 +250,11 @@ export function ApiSettings({
       <header className="settings-heading">
         <div>
           <h1>API 设置</h1>
-          <p>可选用本机配置的模型，也可以自行填写服务地址和模型 ID。</p>
+          <p>由管理员统一配置本机模型。普通用户只能使用已启用的服务。</p>
         </div>
-        <div className={settings?.configured ? "model-status configured" : "model-status"}>
-          {settings?.configured ? <CheckCircle2 size={18} /> : <Server size={18} />}
-          <span>{isImage ? "图像模型" : isVideo ? "视频模型" : "文本模型"}{settings?.configured ? "已配置" : "未配置"}</span>
+        <div className={settings?.configured && !hasUnsavedChanges ? "model-status configured" : "model-status"}>
+          {settings?.configured && !hasUnsavedChanges ? <CheckCircle2 size={18} /> : <Server size={18} />}
+          <span>{isImage ? "图像模型" : isVideo ? "视频模型" : "文本模型"}{settings && hasUnsavedChanges ? "有未保存修改" : settings?.configured ? "已配置" : "未配置"}</span>
         </div>
       </header>
 
@@ -310,7 +319,7 @@ export function ApiSettings({
       ) : null}
 
       <div className="settings-layout">
-        <form className="settings-form" onSubmit={save}>
+        <form className="settings-form" onSubmit={save} onChange={()=>{setMessage(null);setTestResult(null);setError(null)}}>
           <div className="settings-section-heading">
             {isImage ? <Image size={20} /> : isComfyVideo ? <CloudCog size={20} /> : isVideo ? <Video size={20} /> : <Server size={20} />}
             <div>
@@ -322,7 +331,7 @@ export function ApiSettings({
           {isVideo && !isComfyVideo && profiles.length>0 && <div className="settings-field">
             <span>HappyWan · 苏沐 H8</span>
             {profiles.map(p => <button type="button" key={p.model} className={model===p.model && baseUrl===p.baseUrl ? "button primary" : "button secondary"}
-              onClick={() => {setModel(p.model);setBaseUrl(p.baseUrl);setTestResult(null);setError(null);}}>
+              onClick={() => {setModel(p.model);editAddress(p.baseUrl);setTestResult(null);setError(null);}}>
               {p.model} · {p.perClipFen ? (p.perClipFen/100)+" 元/条" : (p.perSecondFen/100)+" 元/秒"}
             </button>)}
             <small>720p · 每条 4–45 秒，按剧情实际分段。价格按人民币估算，以账户分组账单为准。选择后填写密钥并保存。</small>
@@ -332,9 +341,9 @@ export function ApiSettings({
             <input
               type="url"
               value={baseUrl}
-              onChange={(event) => setBaseUrl(event.target.value)}
+              onChange={(event) => editAddress(event.target.value)}
               placeholder={isComfyVideo ? "https://你的 ComfyUI 访问地址" : "https://服务商提供的接口地址/v1"}
-              autoComplete="url"
+              autoComplete="off" spellCheck={false}
               required
             />
             <small>{isComfyVideo ? "填写云机服务商提供的 ComfyUI HTTPS 访问地址；不要把这个地址分享给他人。" : "请自行查阅所选服务商文档，填写兼容接口的根地址。"}</small>
@@ -379,9 +388,9 @@ export function ApiSettings({
                 type={showKey ? "text" : "password"}
                 value={apiKey}
                 onChange={(event) => setApiKey(event.target.value)}
-                placeholder={hasCredential ? "已安全保存；留空则不修改" : "粘贴服务商提供的 API Key"}
+                placeholder={reuseCredential ? "已安全保存，留空则不修改" : "粘贴服务商提供的 API Key"}
                 autoComplete="new-password"
-                required={!hasCredential}
+                required={!reuseCredential} spellCheck={false}
               />
               <button
                 type="button"
@@ -391,7 +400,8 @@ export function ApiSettings({
                 {showKey ? <EyeOff size={18} /> : <Eye size={18} />}
               </button>
             </div>
-            <small>已保存的密钥不会回传到浏览器，也不会写入项目数据库。</small>
+            {endpointChanged ? <small role="status">接口地址已更换，请填写新地址对应的密钥。原密钥不会沿用。</small>
+              : <small>已保存的密钥不会回传到浏览器，也不会写入项目数据库。</small>}
           </label> : (
             <>
               <label className="settings-field">
@@ -441,9 +451,13 @@ export function ApiSettings({
             </>
           )}
 
+          {isImage && <p className="credential-test-note">
+            {hasUnsavedChanges ? "修改后先保存配置，再点「免生图测试连接」。" : "先点「免生图测试连接」核对模型列表，再去资产工作台试生成一张图片。"}
+            {" "}图像 API 密钥由服务商提供。明琰管理.key 只用于登录管理中心。
+          </p>}
           {error ? <p className="form-error" role="alert">{error}</p> : null}
           {message ? <p className="settings-success" role="status">{message}</p> : null}
-          {testResult ? (
+          {testResult && !hasUnsavedChanges ? (
             <p className="connection-success" role="status">
               <CheckCircle2 size={15} />
               {testResult.message} · {testResult.model} · {testResult.latencyMs} ms
@@ -465,15 +479,15 @@ export function ApiSettings({
         <aside className="credential-note">
           <div className="credential-note-icon"><LockKeyhole size={23} /></div>
           <h2>{isComfyVideo ? "云端实例由你掌控" : "密钥保存在系统凭据库"}</h2>
-          <p>{isComfyVideo ? "平台只保存 6006 映射地址和工作流；参考图会直接上传到你的 ComfyUI input 目录。" : "macOS 使用钥匙串，Windows 使用凭据管理器。SQLite 只记录接口地址和模型名称。"}</p>
+          <p>{isComfyVideo ? "平台只保存 6006 映射地址和工作流；参考图会直接上传到你的 ComfyUI input 目录。" : "macOS 使用钥匙串，Windows 使用凭据管理器。项目同步不包含模型配置和密钥。"}</p>
           {isImage || isVideo ? <p className="credential-test-note">{isComfyVideo ? "连接测试只读取 ComfyUI 系统状态，不会运行 H3 工作流或产生云端算力任务。" : `连接测试只读取服务商模型列表，不会生成${isImage ? "图片" : "视频"}，也不会消耗生成额度。`}</p> : null}
-          {isVideo && !isComfyVideo ? <p className="credential-test-note">正式生成时会自动建立白名单临时 HTTPS 通道；任务完成或失败后立即关闭。</p> : null}
+          {isVideo && !isComfyVideo ? <p className="credential-test-note">视频参考图和样音只通过服务商素材库提供。缺少素材或配置不匹配时，提交会暂停。</p> : null}
           {isComfyVideo ? <p className="credential-test-note">H3 官方开源版单条最长 15 秒；平台会自动拆分，不会把 Seedance 的 30 秒规则套到 H3。</p> : null}
           <dl>
-            <div><dt>服务方式</dt><dd>{isComfyVideo ? "自有云端 ComfyUI" : "用户自选 API"}</dd></div>
+            <div><dt>服务方式</dt><dd>{isComfyVideo ? "自有云端 ComfyUI" : "平台统一接入"}</dd></div>
             <div><dt>模型</dt><dd>{model || "尚未填写"}</dd></div>
             {(isImage || isVideo) ? <div><dt>并发任务</dt><dd>{isComfyVideo ? "1（单卡串行）" : concurrency}</dd></div> : null}
-            <div><dt>{isComfyVideo ? "工作流" : "凭据状态"}</dt><dd>{isComfyVideo ? comfyUIVideoSettings?.workflowConfigured ? "已导入" : "尚未导入" : hasCredential ? "已安全保存" : "尚未保存"}</dd></div>
+            <div><dt>{isComfyVideo ? "工作流" : "凭据状态"}</dt><dd>{isComfyVideo ? comfyUIVideoSettings?.workflowConfigured ? "已导入" : "尚未导入" : endpointChanged ? "需要新密钥" : hasCredential ? "已安全保存" : "尚未保存"}</dd></div>
             <div><dt>数据位置</dt><dd>{isComfyVideo ? "本机 + 你的云端" : "仅限这台电脑"}</dd></div>
           </dl>
         </aside>

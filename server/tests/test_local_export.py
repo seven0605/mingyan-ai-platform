@@ -8,6 +8,7 @@ from uuid import uuid4
 import httpx
 import imageio_ffmpeg
 import pytest
+from server.tests.link_support import make_test_link
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
 from server.app import create_app
@@ -131,6 +132,6 @@ def test_cross_project_symlink_is_rejected_before_reading_or_exporting(tmp_path,
         prefix,batch,jobs=seed(client,tmp_path,synthetic_media)
         other,_,other_jobs=seed(client,tmp_path,synthetic_media)
         path=tmp_path/'generated'/prefix.split('/')[-1]/'videos'/(jobs[0]+'.mp4')
-        path.unlink();path.symlink_to(tmp_path/'generated'/other.split('/')[-1]/'videos'/(other_jobs[0]+'.mp4'))
+        path.unlink();make_test_link(path, tmp_path/'generated'/other.split('/')[-1]/'videos'/(other_jobs[0]+'.mp4'))
         assert client.post(prefix+'/exports',json={'batchId':batch}).status_code==409
         assert client.get(prefix+'/exports').json()==[]

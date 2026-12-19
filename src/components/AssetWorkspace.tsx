@@ -1,3 +1,10 @@
+import { inspectCard, wrongPortrait } from "../lib/cardLayout";
+import {DirectorAssetRecall} from "./DirectorAssetRecall";
+import type {DirectorHold} from "../lib/directorReturn";
+import type {AssetVisit,PhotoChoice} from "../lib/videoAssetReturn";
+import { Modal } from "./Modal";
+import { DirectorAssets, imageAdvice } from "./DirectorAssets";
+import { readReview, type ImageCheck } from "./directorData";
 import {
   ArrowLeft,
   Boxes,
@@ -30,11 +37,12 @@ import {
   generateAssetReferenceImage,
   getAssetBatchPlan,
   getAssetLibrary,
+  request,
   getProjectTasks,
   getScreenplay,
   getStoryboards,
   queueAssetBatchPlan,
-  saveAssetLibrary,
+  saveAssetLibrary,saveVideoAssetCard,
   setPrimaryAssetReferenceImage,
 } from "../lib/api";
 import {
@@ -46,13 +54,14 @@ import {
   VISUAL_STANDARD_OPTIONS,
 } from "../lib/assetStandards";
 import {
+  assetTemplate,
   compileAssetPrompt,
   type CompiledAssetPrompt,
 } from "../lib/assetPromptCompiler";
 import type {
   AssetAutomation,
   AssetBatchPlan,
-  AssetItem,
+  AssetItem, EpisodeFocus,
   AssetKind,
   AssetLibrary,
   AssetVisualStandard,
@@ -64,10 +73,17 @@ import type {
 } from "../types";
 
 interface AssetWorkspaceProps {
+  visit?:AssetVisit;
+  recall?:DirectorHold;
+  onChoosePhoto?:(choice:PhotoChoice)=>void;
+  focus?: EpisodeFocus;
+  showFull?:()=>void;
+  director?: boolean;
   project: Project | null;
   onBack: () => void;
   onOpenScreenplay: () => void;
-  onOpenApiSettings: () => void;
+  onOpenVideo?: () => void;
+  onOpenBoards?: () => void;
   onAssetsReady: () => Promise<void>;
   imageModelConfigured: boolean;
 }
@@ -86,7 +102,7 @@ function latestStoryboardTime(storyboards: Storyboard[]) {
 }
 
 function itemReady(item: AssetItem) {
-  if (isCollectiveCharacter(item.kind, item.name)) {
+  if (isCollectiveCharacter(item.kind, item.name, item.visualAnchor)) {
     return Boolean(item.referencePrompt.trim());
   }
   return Boolean(
@@ -98,7 +114,10 @@ function itemReady(item: AssetItem) {
 }
 
 function promptUsesCurrentStandard(item: AssetItem, settings: AssetLibrary["standard"]) {
-  return item.promptStandardSignature === assetStandardSignature(settings);
+  return item.promptStandardSignature === assetStandardSignature(settings)
+    && item.referencePrompt.includes(assetTemplate(item, settings))
+    && (item.kind !== "character" || isCollectiveCharacter(item.kind, item.name, item.visualAnchor)
+      || !wrongPortrait.test(item.referencePrompt));
 }
 
 function editableLibrarySignature(library: AssetLibrary | null) {
@@ -189,12 +208,42 @@ async function cropIdentityPortrait(imageUrl: string) {
   return canvas.toDataURL("image/png");
 }
 
+function useReviewedImages(projectId?: string, updatedAt?: string) {
+  const [check, setCheck] = useState<{id: string; stamp: string; version?: string; message?: string; checks?: ImageCheck[]}>();
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    setCheck(undefined);
+    if (!projectId || !updatedAt) return;
+    let live = true;
+    const scope = {id: projectId, stamp: updatedAt};
+    readReview(projectId, true).then(review => {
+      if (!live) return;
+      const step = review.steps[3];
+      if (step.viewed !== updatedAt) {
+        setCheck({...scope, message: "资产清单已更新，请刷新页面后重新核对。"});
+      } else {
+        setCheck({...scope, version: step.version, message: step.imageWarning, checks: step.imageChecks});
+      }
+    }).catch(() => {
+      if (live) setCheck({...scope, message: "暂时无法读取本机参考图，请重试。"});
+    });
+    return () => { live = false; };
+  }, [projectId, updatedAt, attempt]);
+  const current = check && check.id === projectId && check.stamp === updatedAt ? check : undefined;
+  const preview = (url: string) => current?.version
+    ? url + (url.includes("?") ? "&" : "?") + "review=" + current.version
+    : url;
+  return {current, preview, retry: () => setAttempt(n => n + 1)};
+}
+
 export function AssetWorkspace({
+  director = false, focus, showFull, visit, onChoosePhoto, recall,
   project,
   onBack,
   onOpenScreenplay,
-  onOpenApiSettings,
   onAssetsReady,
+  onOpenVideo,
+  onOpenBoards,
   imageModelConfigured,
 }: AssetWorkspaceProps) {
   const [screenplay, setScreenplay] = useState<Screenplay | null>(null);
@@ -203,6 +252,7 @@ export function AssetWorkspace({
   const [savedSignature, setSavedSignature] = useState("");
   const [kind, setKind] = useState<AssetKind>("character");
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [visitError,setVisitError]=useState("");
   const [loading, setLoading] = useState(true);
   const [extracting, setExtracting] = useState(false);
   const [enriching, setEnriching] = useState(false);
@@ -212,8 +262,7 @@ export function AssetWorkspace({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [settingPrimary, setSettingPrimary] = useState(false);
   const [buildingIdentityMaster, setBuildingIdentityMaster] = useState(false);
-  const [stateLabel, setStateLabel] = useState("");
-  const [statePrompt, setStatePrompt] = useState("");
+  const [stateDrafts, setStateDrafts] = useState<Record<string,{label:string;prompt:string}>>({});
   const [promptPreview, setPromptPreview] = useState<{
     assetId: string;
     compiled: CompiledAssetPrompt;
@@ -231,15 +280,25 @@ export function AssetWorkspace({
   const [notice, setNotice] = useState<string | null>(null);
   const [automation, setAutomation] = useState<AssetAutomation | null>(null);
   const [automationStarting, setAutomationStarting] = useState(false);
+  const [confirmBatch, setConfirmBatch] = useState<{
+    projectId:string; version:string; items:AssetItem[]; label:string; episode?:number;
+  } | null>(null);
   const automationStartLock = useRef(false);
   const [automationPollingError, setAutomationPollingError] = useState<string | null>(null);
   const projectScope = useRef(project?.id);
   projectScope.current = project?.id;
   const automationActive = automation?.status === "preparing" || automation?.status === "generating";
   const automationBusy = automationActive || automationStarting;
+  const images = useReviewedImages(!automationBusy && screenplay?.status === "approved" ? project?.id : undefined, library?.updatedAt);
+  const checks = useMemo(() => new Map(images.current?.checks?.map(c=>[c.assetId,c])),[images.current?.checks]);
+  const editor = useRef<HTMLElement>(null);
+  const gallery = useRef<HTMLDivElement>(null);
+  const writing = automationStarting || extracting || enriching || saving || !!generatingId
+    || settingPrimary || buildingIdentityMaster || batchSaving || batchQueueing;
 
 
   useEffect(() => {
+    setConfirmBatch(null);
     if (!project) {
       setLoading(false);
       setScreenplay(null);
@@ -270,7 +329,24 @@ export function AssetWorkspace({
         setStoryboards(storyboardResult);
         setLibrary(libraryResult);
         setSavedSignature(editableLibrarySignature(libraryResult));
-        setSelectedId(libraryResult?.items[0]?.id ?? null);
+        if(visit){
+          const matching=libraryResult?.items.filter(a=>a.id===visit.assetId)??[];
+          const target=matching[0];
+          const board=storyboardResult.find(b=>b.episodeNumber===visit.episodeNumber);
+          if(visit.projectId!==project.id || board?.projectId!==project.id ||
+            board.contentVersion!==visit.contentVersion || board.screenplayUpdatedAt!==screenplayResult?.updatedAt ||
+            !board.groups.some(g=>g.index===visit.groupIndex)){
+            setVisitError("原镜头的分镜版本已变化，请返回视频预检重新核对。");
+          }else if(!libraryResult || libraryResult.projectId!==project.id || libraryResult.updatedAt!==visit.libraryVersion){
+            setVisitError("资产库已更新，请返回视频预检核对变化后重新打开。");
+          }else if(matching.length!==1||target.name!==visit.name||target.kind!==visit.kind){
+            setVisitError("无法唯一确定这个资产，未打开其他同名项。");
+          }else{
+            setKind(target.kind);
+            setSelectedId(target.id);
+            setPreviewImageId(visit.imageId||null);
+          }
+        }else setSelectedId(libraryResult?.items[0]?.id ?? null);
         setBatchPlan(batchPlanResult);
         setBatchTasks(taskResult);
         setAutomation(automationResult);
@@ -286,7 +362,7 @@ export function AssetWorkspace({
     return () => {
       active = false;
     };
-  }, [project]);
+  }, [project?.id,visit]);
 
   useEffect(() => {
     if (!project || !automationActive) return;
@@ -316,23 +392,61 @@ export function AssetWorkspace({
     () => latestStoryboardTime(storyboards.filter((item) => item.screenplayUpdatedAt === screenplay?.updatedAt)),
     [storyboards, screenplay?.updatedAt],
   );
+  const focusedBoard = focus && storyboards.find(board=>board.projectId===focus.projectId &&
+    board.episodeNumber===focus.episodeNumber && board.contentVersion===focus.contentVersion &&
+    board.screenplayUpdatedAt===screenplay?.updatedAt && screenplay.status==="approved");
+  // Scope browsing only. A write always preserves the full shared library.
+  const visibleAssets = useMemo(()=>{
+    const items=library?.items ?? [];
+    if(visit)return items.filter(a=>a.id===visit.assetId&&a.kind===visit.kind&&a.name===visit.name);
+    if(!focus)return items;
+    if(!focusedBoard)return [];
+    const bound = new Set(focusedBoard.groups.flatMap(g=>g.authoredAssetIds ?? []));
+    return items.filter(item=>bound.has(item.id) || item.appearances.some(place=>
+      Number(place.match(/第\s*(\d+)\s*集/)?.[1])===focus.episodeNumber));
+  },[focus,focusedBoard,library,visit]);
   const filteredItems = useMemo(
-    () => library?.items.filter((item) => item.kind === kind) ?? [],
-    [kind, library],
+    () => visibleAssets.filter((item) => item.kind === kind),
+    [kind, visibleAssets],
   );
   const selectedItem = filteredItems.find((item) => item.id === selectedId) ?? filteredItems[0] ?? null;
+  const stateDraft = selectedItem && stateDrafts[selectedItem.id];
+  const stateLabel = stateDraft?.label ?? "";
+  const statePrompt = stateDraft?.prompt ?? "";
+  const hasDrafts = Object.keys(stateDrafts).length > 0;
+  function editState(label:string, prompt:string) {
+    if (!selectedItem) return;
+    setStateDrafts(current => {
+      const next = {...current};
+      if (label || prompt) next[selectedItem.id] = {label,prompt};
+      else delete next[selectedItem.id];
+      return next;
+    });
+  }
   const primaryImage = selectedItem?.referenceImages.find(
     (image) => image.id === selectedItem.primaryReferenceImageId,
   ) ?? selectedItem?.referenceImages[0] ?? null;
+  const newest = selectedItem?.referenceImages.at(-1);
+  const pendingCard = selectedItem?.status === "draft" && newest?.role === "asset-card"
+    && newest.taskId && library && newest.prompt === compileAssetPrompt(selectedItem, library.standard).prompt
+    ? newest : null;
   const previewImage = selectedItem?.referenceImages.find(
     (image) => image.id === previewImageId,
-  ) ?? primaryImage;
+  ) ?? pendingCard ?? primaryImage;
   const previewVersion = previewImage
     ? (selectedItem?.referenceImages.findIndex((image) => image.id === previewImage.id) ?? -1) + 1
     : 0;
   const selectedIsCollective = selectedItem
-    ? isCollectiveCharacter(selectedItem.kind, selectedItem.name)
+    ? isCollectiveCharacter(selectedItem.kind, selectedItem.name, selectedItem.visualAnchor)
     : false;
+  const singleCharacter = selectedItem?.kind === "character" && !selectedIsCollective;
+  const imageCheck = selectedItem && checks.get(selectedItem.id);
+  const checking = !imageCheck || !images.current?.version;
+  const missingPrimary = imageCheck?.primary === "missing";
+  const unavailable = checking || (previewImage && imageCheck?.missingHistory?.includes(previewImage.id))
+    || (missingPrimary && previewImage?.id === primaryImage?.id);
+  const missingMaster = imageCheck?.activeMasterMissing
+    || (imageCheck?.master === "missing" && imageCheck.masterId === selectedItem?.identityMasterId);
   const identityMaster = selectedItem?.identityMasters.find(
     (master) => master.id === selectedItem.identityMasterId,
   ) ?? null;
@@ -346,6 +460,73 @@ export function AssetWorkspace({
   );
   const dirty = Boolean(library && editableLibrarySignature(library) !== savedSignature);
   const activeStandard = library?.standard ?? DEFAULT_ASSET_STANDARD;
+  const [report, setReport] = useState<{id:string; warn:boolean; text:string} | null>(null);
+  const layout = singleCharacter && previewImage?.role === "asset-card" && report?.id === previewImage.id ? report : null;
+  const acceptTemplate = !visit && selectedItem?.status === "draft"
+    && previewImage?.role === "asset-card" && !!previewImage.taskId
+    && previewImage.prompt === compileAssetPrompt(selectedItem, activeStandard).prompt;
+  const [repair, setRepair] = useState<{pid:string; aid:string; id:string} | null>(null);
+  useEffect(() => {
+    setRepair(null);
+    setGeneratingId(null);
+  }, [project?.id]);
+  useEffect(() => {
+    if (!repair || repair.pid !== project?.id) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check(job: NonNullable<typeof repair>) {
+      try {
+        const tasks = await getProjectTasks(job.pid);
+        if (cancelled) return;
+        setBatchTasks(tasks);
+        const task = tasks.find(t => t.id === job.id);
+        if (!task) throw new Error("请在任务中心核对重绘记录，避免重复提交");
+        if (task.status === "queued" || task.status === "running") {
+          timer = setTimeout(() => void check(job), 3000);
+          return;
+        }
+        if (task.status !== "completed") throw new Error(task.error || "重绘未完成，原图已保留");
+        const result = await getAssetLibrary(job.pid);
+        if (cancelled) return;
+        const image = result?.items.find(a => a.id === job.aid)?.referenceImages.find(img => img.id === job.id);
+        if (dirty || !result || !image) throw new Error("重绘已完成，请核对未保存的修改后重新打开资产页查看新版本");
+        setLibrary(result);
+        setSavedSignature(editableLibrarySignature(result));
+        setBatchPlan(current => current ? { ...current, current: false } : current);
+        if (selectedItem?.id === job.aid) setPreviewImageId(image.id);
+        setNotice("重绘完成，请检查新版。采用前保留原主图。");
+      } catch (e) {
+        if (cancelled) return;
+        setNotice(null);
+        setError(e instanceof Error ? e.message : "请在任务中心查看重绘进度");
+      }
+      setRepair(null);
+      setGeneratingId(null);
+    }
+    void check(repair);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [repair, project?.id, selectedItem?.id, dirty]);
+  async function repairCard() {
+    if (!project || !library || !selectedItem || writing || dirty || automationBusy || !selectedItem.primaryReferenceImageId) return;
+    setGeneratingId(selectedItem.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const [task] = await request<ProjectTask[]>(`/api/projects/${project.id}/assets/recast`, {
+        method: "POST",
+        body: JSON.stringify({ requestId: crypto.randomUUID(), expectedUpdatedAt: library.updatedAt,
+          sourceImages: { [selectedItem.id]: selectedItem.primaryReferenceImageId },
+          reason: "按项目固定模板纠正资产卡版式", repairLayout: true }),
+      });
+      if (projectScope.current !== project.id) return;
+      setRepair({pid: project.id, aid: selectedItem.id, id: task.id});
+      setNotice("已提交重绘，可在任务中心查看进度。");
+    } catch (e) {
+      if (projectScope.current !== project.id) return;
+      setGeneratingId(null);
+      setError(e instanceof Error ? e.message : "请先在任务中心核对是否已提交");
+    }
+  }
   const selectedStandard = VISUAL_STANDARD_OPTIONS.find(
     (option) => option.id === activeStandard.visualStandard,
   ) ?? VISUAL_STANDARD_OPTIONS[0];
@@ -364,7 +545,7 @@ export function AssetWorkspace({
       && promptUsesCurrentStandard(item, activeStandard)
       && !(
         item.kind === "character"
-        && !isCollectiveCharacter(item.kind, item.name)
+        && !isCollectiveCharacter(item.kind, item.name, item.visualAnchor)
         && item.referenceImages.length > 0
       )
     )) ?? [],
@@ -395,13 +576,48 @@ export function AssetWorkspace({
     && batchPlan.items.length === selectedBatchItems.length
     && batchPlan.items.every((item) => batchSelectedIds.includes(item.assetId)),
   );
-  const latestBatchId = batchTasks.find((task) => task.batchId)?.batchId;
+  const latestBatchId = batchTasks.find((task) => task.type === "asset-image" && task.batchId)?.batchId;
   const latestBatchTasks = latestBatchId
     ? batchTasks.filter((task) => task.batchId === latestBatchId)
     : [];
   const latestBatchCompleted = latestBatchTasks.filter((task) => task.status === "completed").length;
   const latestBatchActive = latestBatchTasks.filter((task) => task.status === "queued" || task.status === "running").length;
   const latestBatchNeedsAction = latestBatchTasks.length - latestBatchCompleted - latestBatchActive;
+  // Manually selected batches do not enter the one-click automation loop.
+  // Fetch tasks first, then read the committed versions. Never overwrite edits.
+  const [batchReadError, setBatchReadError] = useState(false);
+  const watchBatch = latestBatchActive > 0 && !automationBusy && !writing && !dirty && !hasDrafts && !loading;
+  useEffect(() => {
+    if (!project || !watchBatch || !latestBatchId) return;
+    const pid = project.id;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const tasks = await getProjectTasks(pid);
+        if (stopped) return;
+        const group = tasks.filter(t => t.type === "asset-image" && t.batchId === latestBatchId);
+        if (!group.length) throw Error("未找到当前批次");
+        if (group.filter(t => t.status === "completed").length !== latestBatchCompleted ||
+            !group.some(t => t.status === "queued" || t.status === "running")) {
+          const [current, plan] = await Promise.all([getAssetLibrary(pid), getAssetBatchPlan(pid)]);
+          if (stopped) return;
+          if (current) {
+            setLibrary(current);
+            setSavedSignature(editableLibrarySignature(current));
+            setBatchPlan(plan);
+          }
+        }
+        setBatchReadError(false);
+        setBatchTasks(tasks);
+      } catch {
+        if (!stopped) setBatchReadError(true);
+      }
+      if (!stopped) timer = setTimeout(poll, 2500);
+    };
+    timer = setTimeout(poll, 1200);
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [project?.id, watchBatch, latestBatchId, latestBatchCompleted]);
   const libraryCurrent = Boolean(
     library
     && screenplay
@@ -410,12 +626,18 @@ export function AssetWorkspace({
   );
 
   const handleExtract = async () => {
-    if (!project) return;
+    if (!project || !screenplay || dirty || hasDrafts || writing || automationBusy) return;
     setExtracting(true);
     setError(null);
     setNotice(null);
     try {
-      const result = await extractAssetLibrary(project.id);
+      const result = await extractAssetLibrary(project.id, library?.updatedAt, screenplay.updatedAt, currentStoryboardUpdatedAt);
+      if (result.updatedAt === library?.updatedAt) {
+        setNotice("清单已是最新，已保留确认记录和原有制作清单。");
+        return;
+      }
+      setPromptPreview(null);
+      setPreviewImageId(null);
       setLibrary(result);
       setSavedSignature(editableLibrarySignature(result));
       const firstCharacter = result.items.find((item) => item.kind === "character");
@@ -496,7 +718,7 @@ export function AssetWorkspace({
     const signature = assetStandardSignature(activeStandard);
     setLibrary({
       ...library,
-      items: library.items.map((item) => ({
+      items: library.items.map((item) => promptUsesCurrentStandard(item, activeStandard) ? item : ({
         ...item,
         referencePrompt: compileAssetPrompt(item, activeStandard).prompt,
         promptStandardSignature: signature,
@@ -568,15 +790,16 @@ export function AssetWorkspace({
   };
 
   const handleSave = async () => {
-    if (!project || !library) return;
+    if (!project || !library || (visit&&selectedItem?.id!==visit.assetId)) return;
     setSaving(true);
     setError(null);
     try {
-      const result = await saveAssetLibrary(project.id, library);
+      const result = visit&&selectedItem ? await saveVideoAssetCard(project.id,library,selectedItem,visit)
+        : await saveAssetLibrary(project.id, library);
       setLibrary(result);
       setSavedSignature(editableLibrarySignature(result));
       setBatchPlan((current) => current ? { ...current, current: false } : current);
-      setNotice("资产卡已保存，可以逐项确认后进入生图预检。");
+      setNotice(visit?"资产卡已保存，返回视频预检时将核对受影响的镜头。":"资产卡已保存，可以逐项确认后进入生图预检。");
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "资产保存失败");
     } finally {
@@ -587,7 +810,7 @@ export function AssetWorkspace({
   const handleGenerate = async () => {
     if (!project || !selectedItem) return;
     if (!imageModelConfigured) {
-      setError("请先在 API 设置中配置并测试图像生成模型");
+      setError("请联系管理员启用图像服务");
       return;
     }
     if (dirty) {
@@ -619,16 +842,17 @@ export function AssetWorkspace({
   };
 
   const handleCreateIdentityMaster = async () => {
-    if (!project || !selectedItem || !previewImage || selectedIsCollective) return;
+    if (!project || !library || !selectedItem || !previewImage || !singleCharacter || unavailable) return;
     setBuildingIdentityMaster(true);
     setError(null);
     try {
-      const imageData = await cropIdentityPortrait(previewImage.url);
+      const imageData = await cropIdentityPortrait(images.preview(previewImage.url));
       const result = await createAssetIdentityMaster(
         project.id,
         selectedItem.id,
         previewImage.id,
         imageData,
+        library.updatedAt,
       );
       setLibrary(result);
       setSavedSignature(editableLibrarySignature(result));
@@ -660,8 +884,7 @@ export function AssetWorkspace({
       setBatchPlan((current) => current ? { ...current, current: false } : current);
       const updatedItem = result.items.find((item) => item.id === selectedItem.id);
       setPreviewImageId(updatedItem?.referenceImages.at(-1)?.id ?? null);
-      setStateLabel("");
-      setStatePrompt("");
+      editState("", "");
       await onAssetsReady();
     } catch (generationError) {
       setError(generationError instanceof Error ? generationError.message : "剧情状态图生成失败");
@@ -671,7 +894,7 @@ export function AssetWorkspace({
   };
 
   const handleSetPrimary = async () => {
-    if (!project || !selectedItem || !previewImage) return;
+    if (!project || !library || !selectedItem || !previewImage) return;
     if (dirty) {
       setError("请先保存资产文字修改，再切换主参考图");
       return;
@@ -683,10 +906,13 @@ export function AssetWorkspace({
         project.id,
         selectedItem.id,
         previewImage.id,
+        library.updatedAt,
+        acceptTemplate,
       );
       setLibrary(result);
       setSavedSignature(editableLibrarySignature(result));
       setBatchPlan((current) => current ? { ...current, current: false } : current);
+      setNotice(acceptTemplate ? "已确认新版资产卡并设为主图" : "已设置主参考图");
     } catch (primaryError) {
       setError(primaryError instanceof Error ? primaryError.message : "主参考图设置失败");
     } finally {
@@ -750,6 +976,9 @@ export function AssetWorkspace({
     setError(null);
     try {
       const queuedTasks = await queueAssetBatchPlan(project.id);
+      if (projectScope.current !== project.id) return;
+      setNotice(null);
+      setBatchReadError(false);
       setBatchTasks((current) => [...queuedTasks, ...current]);
       setBatchAcknowledged(false);
       setBatchOpen(false);
@@ -760,20 +989,25 @@ export function AssetWorkspace({
     }
   };
 
+  const disabledReason = !libraryCurrent ? "请先同步剧本与分镜，再选择要生成的资产。" :
+    dirty || hasDrafts ? "请先保存资产修改或处理状态图草稿。" : "";
+  const reviewGeneration = (items:AssetItem[], label:string, episode?:number) => {
+    if (!project || !library || disabledReason || !items.length || writing || automationBusy) return;
+    setConfirmBatch({projectId:project.id,version:library.updatedAt,items,label,episode});
+  };
   const handleOneClickAssets = async () => {
-    if (!project || automationBusy || automationStartLock.current) return;
+    if (!project || !confirmBatch || disabledReason || writing || automationBusy || automationStartLock.current) return;
+    setConfirmBatch(null);
+    if (confirmBatch.projectId!==project.id || confirmBatch.version!==library?.updatedAt) {
+      setError("清单已变化，请重新选择要生成的资产。");
+      return;
+    }
     automationStartLock.current = true;
     const projectId = project.id;
     setAutomationStarting(true); setError(null); setNotice(null);
     try {
-      let saved = library;
-      if (saved && dirty) saved = await saveAssetLibrary(projectId, saved);
-      // Synchronizing a new screenplay/storyboard is local preparation and part
-      // of the same user-authorized click. Keep existing images and manual cards.
-      if (!saved || !libraryCurrent) saved = await extractAssetLibrary(projectId);
-      if (projectScope.current !== projectId) return;
-      setLibrary(saved); setSavedSignature(editableLibrarySignature(saved));
-      const state = await startAssetAutomation(projectId, saved.updatedAt);
+      const state = await startAssetAutomation(projectId, confirmBatch.version,
+        confirmBatch.items.map(item=>item.id), confirmBatch.episode);
       if (projectScope.current !== projectId) return;
       setAutomation(state);
     } catch (e: unknown) {
@@ -787,15 +1021,72 @@ export function AssetWorkspace({
     try { setAutomation(await pauseAssetAutomation(project.id)); }
     catch (e: unknown) { setError(e instanceof Error ? e.message : '暂停请求未保存'); }
   };
-  const missingImages = library?.items.filter((item) => item.referenceImages.length === 0).length ?? 0;
+  function openAsset(item:AssetItem) {
+    setKind(item.kind);
+    setSelectedId(item.id);
+    setPromptPreview(null);
+    setPreviewImageId(null);
+    setLightboxOpen(false);
+    requestAnimationFrame(()=>{
+      editor.current?.focus({preventScroll:true});
+      editor.current?.scrollIntoView({block:"start"});
+    });
+  }
+  const currentBoards = useMemo(()=>storyboards.filter(item=>item.screenplayUpdatedAt === screenplay?.updatedAt),[storyboards,screenplay?.updatedAt]);
+  // The director review reports the entire project. Other episodes must not
+  // appear as blockers for this episode, but keep version/read errors visible.
+  const inspectHere=focus && images.current?.checks;
+  const attention=inspectHere?visibleAssets.filter(item=>{
+    const check=checks.get(item.id);
+    return !check || imageAdvice(item,check) || check.activeMasterMissing;
+  }):[];
+  const imageWarning=inspectHere ? (attention.length ?
+    "本集有 "+attention.length+" 项待核对，详情见图册。":"") : images.current?.message;
+  const boardCount = currentBoards.length;
+  const legacyCount = currentBoards.filter(item=>!item.directorSkill && !item.manuallyEdited
+    && item.model.startsWith("local-screenplay-compiler")).length;
+  const remainingRun = library?.items.filter(item=>!item.referenceImages.length && automation?.assetIds?.includes(item.id)) ?? [];
   const resumeAutomation = automation && ['failed', 'interrupted', 'paused'].includes(automation.status);
 
+  function backToVideo(){
+    if(writing)return;
+    if((dirty||hasDrafts)&&!window.confirm("放弃当前资产未保存的修改和状态图草稿，返回视频预检吗？已经保存的内容和视频勾选会保留。"))return;
+    onBack();
+  }
+  if(visit&&!loading&&(visitError||!libraryCurrent||!selectedItem||screenplay?.status!=="approved"||automationBusy)){
+    return <main className="asset-page">
+      <section className="ep-path" role="alert">
+        <div><strong>{visit.name} · 暂时无法编辑</strong>
+          <p>{visitError||error||(automationBusy?"项目正在制作资产，完成后再核对。":"剧本或资产库与分镜不一致，请先回资产工作台核对。")}</p>
+        </div>
+        <button className="button secondary compact" disabled={writing} onClick={backToVideo}>返回视频预检</button>
+      </section>
+    </main>;
+  }
+
+  if(focus && !loading && !focusedBoard)return <main className="asset-page">
+    <section className="ep-path" role="alert">
+      <div><strong>第 {focus.episodeNumber} 集分镜待核对</strong><p>{error || "剧本或分镜版本已变化。请返回分镜工作台重新打开本集。"}</p></div>
+      <button className="button secondary compact" onClick={onOpenBoards}>返回分镜工作台</button>
+    </section></main>;
+
   return (
-    <main className="asset-page">
-      <header className="asset-page-heading">
+    <main className="asset-page" data-edit-label={hasDrafts ? dirty?"资产资料和状态图草稿":"状态图草稿":"资产资料"} data-director-edit={dirty || hasDrafts} data-director-busy={writing} data-director-view={library?.updatedAt ?? ""} data-director-images={images.current?.version} data-director-pending={automationBusy || hasDrafts || dirty || loading || extracting || enriching || saving || !!generatingId || settingPrimary || buildingIdentityMaster}>
+      {visit?<section className="ep-path av-toolbar" aria-label="镜头关联资产">
+        <div>
+          <strong>第 {visit.episodeNumber} 集第 {visit.groupIndex} 组 · {visit.name} · {KIND_META[visit.kind].label}</strong>
+          <p>仅本组选图不改共用资产。保存资产、切换主图或重建母版会影响全剧引用它的镜头。</p>
+          {visit.imageId&&selectedItem&&!selectedItem.referenceImages.some(i=>i.id===visit.imageId)&&
+            <p role="alert">原选图版本已失效，当前仅展示主图。请返回视频预检重新选图。</p>}
+        </div>
+        <button className="button secondary compact" type="button" disabled={writing} onClick={backToVideo}>返回视频预检</button>
+        <button className="button primary compact" type="button" disabled={!dirty||writing||automationBusy} onClick={handleSave}>
+          {saving?"保存中…":"保存本项资产"}
+        </button>
+      </section>:<header className="asset-page-heading">
         <div>
           <button className="text-action" type="button" onClick={onBack}>
-            <ArrowLeft size={15} /> 返回创作空间
+            <ArrowLeft size={15} /> 返回首页
           </button>
           <h1>一致性资产工作台</h1>
           <p>{project?.name ?? "未选择项目"} · 从已确认剧本整理角色、场景与物品视觉规范</p>
@@ -804,8 +1095,54 @@ export function AssetWorkspace({
           <CheckCircle2 size={16} />
           {screenplay?.status === "approved" ? "剧本已确认" : "等待剧本确认"}
         </div>
-      </header>
+      </header>}
 
+      {focus && !loading && <section className="ep-path" aria-label="本集资产">
+        <div><strong>第 {focus.episodeNumber} 集 · 核对资产{library?" · "+visibleAssets.length+" 项":""}</strong>
+          <p>{!library?"请先整理项目资产清单，整理后仅显示本集相关项。":
+            !visibleAssets.length?"暂无本集出场记录。可打开完整资产库检查，视频预检会按镜头核对实际引用。":
+            "按出场记录和导演指定的绑定筛选。修改共用资产会影响引用该资产的其他集。"}
+            {automationBusy && " 资产正在制作中。"}</p></div>
+        <button className="button secondary compact" disabled={writing} onClick={onOpenBoards}>返回分镜工作台</button>
+        <button className="button secondary compact" disabled={writing} onClick={showFull}>完整资产库</button>
+        <button className="button primary compact" disabled={!libraryCurrent || writing || automationBusy}
+          onClick={onOpenVideo}>预检第 {focus.episodeNumber} 集视频</button>
+      </section>}
+      {!visit && library && screenplay?.status === "approved" && !automationBusy && <div className="dr-picture-check" data-warning={!!imageWarning}>
+        <span role="status">{!focus && imageWarning && "全剧核对 · "}{imageWarning || (images.current
+          ? (inspectHere ? "本集资产核对完成。视频预检会按每组镜头检查实际引用。" : "主参考图和身份母版已核对。请检查画面与角色是否一致。")
+          : "正在核对本机图片…")}</span>
+        <button type="button" className="text-action" onClick={images.retry} disabled={!images.current || writing}>
+          <RefreshCw size={14} /> 重新核对图片
+        </button>
+        {!director && !libraryCurrent &&
+          <button type="button" className="button secondary compact" disabled={writing || dirty || hasDrafts} onClick={handleExtract}>
+            同步剧本与分镜（不消耗额度）
+          </button>}
+        {!director && !focus && libraryCurrent && boardCount > legacyCount &&
+          <button type="button" className="button secondary compact" disabled={writing} onClick={onOpenVideo}>
+            去视频预检
+          </button>}
+        {!director && !focus && (!boardCount || legacyCount > 0) && <div className="da-boards">
+          <span>{legacyCount ? legacyCount+" 集仍是旧草稿，请先核对分镜版本。" : "还没有当前剧本的分镜。可先整理资产，再选择导演 Skill。"}</span>
+          <button type="button" className="button secondary compact" disabled={writing} onClick={onOpenBoards}>
+            去分镜工作台
+          </button>
+        </div>}
+      </div>}
+      {confirmBatch && <Modal className="dr-leave" aria-labelledby="asset-all-title" initialFocus=".secondary" onDismiss={()=>setConfirmBatch(null)}>
+        <h2 id="asset-all-title">{confirmBatch.label} · {confirmBatch.items.length} 张</h2>
+        <p>{confirmBatch.episode && "第 "+confirmBatch.episode+" 集 · "}只处理下列资产，已有图片保留。共用资产生成后可在其他集复用。</p>
+        <div className="da-confirm-list">{confirmBatch.items.map(item=>
+          <div key={item.id}>{KIND_META[item.kind].label} · {item.name}</div>)}</div>
+        <p>自动完善缺失资料并生图，消耗文本和图片额度。资料格式异常时最多再请求两次。
+          {estimatedUnitCost===null ? "暂无图片费用估算。" : "按历史均价估算，图片约 "+formatCost(estimatedUnitCost*confirmBatch.items.length)+"，另计文本费用。"}</p>
+        <div className="dr-actions">
+          <button type="button" className="button secondary" onClick={()=>setConfirmBatch(null)}>取消</button>
+          <button type="button" className="button primary" disabled={writing || automationBusy || !!disabledReason}
+            onClick={()=>void handleOneClickAssets()}>确认生成 {confirmBatch.items.length} 张并消耗额度</button>
+        </div>
+      </Modal>}
       {error && !library ? <p role="alert" className="form-error asset-error">{error}</p> : null}
       {loading ? (
         <section className="asset-gate"><LoaderCircle className="spinning" size={24} /> 正在读取资产工程…</section>
@@ -826,41 +1163,48 @@ export function AssetWorkspace({
         <section className="asset-gate asset-empty">
           <Sparkles size={32} />
           <h2>建立第一版一致性资产库</h2>
-          <p>一次启动后自动整理、补齐、编译并生成本批参考图。会消耗已配置的文本和图片额度，无需逐项确认。</p>
-          <button className="button primary" type="button" disabled={extracting || automationStarting} onClick={() => void handleOneClickAssets()}>
-            {extracting ? <LoaderCircle className="spinning" size={17} /> : <Boxes size={17} />}
-            {automationStarting ? "正在启动…" : "一键整理并生成全部资产（消耗文本和图片额度）"}
+          <p>从已确认剧本{boardCount ? "和已有分镜" : ""}提取角色、场景与物品。可先检查分集清单和画风，再决定为哪些资产生图。</p>
+          <button className="button primary" type="button" disabled={writing || automationBusy} onClick={handleExtract}>
+            <Boxes size={17}/>{extracting ? "正在整理…" : "整理资产清单（不消耗额度）"}
           </button>
-          {error ? <div className="form-error">{error}</div> : null}
         </section>
       ) : (
         <>
-          <section className="asset-auto-panel" aria-label="一键资产制作">
-            <div><h2>一键制作本批资产</h2><p>自动补齐资料 → 编译提示词 → 保存生产清单 → 批量生图。已有图片保留，无需逐项确认。资料格式异常会自动补试最多2次，消耗文本额度；仍有异常时，其余就绪资产继续生图。{!libraryCurrent ? " 将先自动同步当前剧本与分镜。" : ""}</p></div>
-            <div className="asset-auto-actions"><button className="button primary" disabled={automationBusy || loading || extracting || saving || enriching || (!missingImages && libraryCurrent)}
-              onClick={() => void handleOneClickAssets()}>
-              {automationBusy ? '正在整批制作…' : !libraryCurrent ? '一键同步并制作全部缺图（消耗文本和图片额度）' : !missingImages ? '本批参考图已齐全' : resumeAutomation ? '一键继续剩余资产（消耗文本和图片额度）' : `一键补齐并生成全部缺图（${missingImages}项，消耗文本和图片额度）`}
-            </button>
+          {!visit && <div ref={gallery} hidden={automationBusy} inert={writing || automationBusy}>
+            {recall&&director&&<DirectorAssetRecall hold={recall} items={visibleAssets}
+              checks={checks} open={openAsset} preview={images.preview}/>}
+            <DirectorAssets key={project.id+":"+focus?.episodeNumber} initiallyOpen={!director || !!focus}
+              boards={currentBoards} generate={reviewGeneration} disabledReason={disabledReason} items={visibleAssets} scopedEpisode={focus?.episodeNumber} checks={checks} selected={selectedItem?.id}
+              open={openAsset} preview={images.preview} dirty={dirty}/>
+          </div>}
+          {error ? <p role="alert" className="form-error asset-error">{error}</p> : null}
+          {!visit && (automation || automationStarting) && <section className="asset-auto-panel" aria-label="资产制作进度">
+            <div className="asset-auto-actions">
+            {automationStarting && <span>正在提交所选资产…</span>}
+            {resumeAutomation && remainingRun.length>0 && (!focus || remainingRun.every(a=>visibleAssets.includes(a))) &&
+              <button type="button" className="button primary" disabled={automationBusy || writing || !!disabledReason}
+                onClick={()=>reviewGeneration(remainingRun,"继续上次任务",focus?.episodeNumber)}>
+                继续上次任务 · 剩余 {remainingRun.length} 张
+              </button>}
             {automationActive ? <button className="button secondary" disabled={automation?.pauseRequested} onClick={() => void handlePauseAutomation()}>{automation?.pauseRequested ? '当前请求完成后暂停' : '暂停（当前请求完成后生效）'}</button> : null}
-            {!imageModelConfigured || error?.includes("一键制作需要先配置") ? <button className="text-action" onClick={onOpenApiSettings}>补齐模型配置</button> : null}</div>
-            {error ? <p role="alert" className="form-error asset-error">{error}</p> : null}
+            {!imageModelConfigured || error?.includes("一键制作需要先配置") ? <small>请联系管理员启用图像服务</small> : null}</div>
             {automation ? <div className="asset-auto-progress" role="status">
               <strong>{automation.status === 'completed' ? '本批资产已完成' : automation.status === 'preparing' ? '正在自动补齐资产资料' : automation.status === 'generating' ? '正在批量生成参考图' : automation.status === 'paused' ? '已暂停，进度已保存' : '本次制作已停止，已完成内容保留'}</strong>
               {automationActive && automation.progressMessage ? <p>{automation.progressMessage}</p> : null}
               {automationActive && automation.activeAssetNames?.length ? <small>当前处理：{automation.activeAssetNames.join('、')}。正在等待模型回复，无需再点继续。</small> : null}
               <label>资料就绪 {automation.prepared}/{automation.total}<progress max={automation.total || 1} value={automation.prepared} /></label>
               <label>参考图完成 {automation.completed}/{automation.total}<progress max={automation.total || 1} value={automation.completed} /></label>
-              <small>保留已有图片资产 {automation.existingKept} 项 · 正在生成 {automation.running} 项 · 排队/可恢复 {automation.queued} 项 · 失败 {automation.failed} 项</small>
+              <small>正在生成 {automation.running} 项 · 排队/可恢复 {automation.queued} 项 · 失败 {automation.failed} 项</small>
               {automation.error ? <p>{automation.error}</p> : null}
               {automation.preparationProblems?.length ? <details><summary>查看 {automation.pendingPreparation} 项资料问题</summary><ul>{automation.preparationProblems.map((item, index) => <li key={index}>{item.name}：{item.reason}</li>)}</ul></details> : null}
               {automationPollingError ? <p>{automationPollingError} 已保存进度会在连接恢复后刷新。</p> : null}
-            </div> : <small>本次缺图 {missingImages} 项，保留已有图片资产 {generatedCount} 项。文字与图片按你的服务商计费；图片并发沿用API设置。</small>}
-          </section>
-          <section className="asset-toolbar" inert={automationBusy}>
+            </div> : null}
+          </section>}
+          {!visit&&<section className="asset-toolbar" inert={automationBusy || writing}>
             <div className="asset-kind-tabs" role="tablist" aria-label="资产类型">
               {(Object.entries(KIND_META) as [AssetKind, (typeof KIND_META)[AssetKind]][]).map(([id, meta]) => {
                 const Icon = meta.icon;
-                const count = library.items.filter((item) => item.kind === id).length;
+                const count = visibleAssets.filter((item) => item.kind === id).length;
                 return (
                   <button
                     className={kind === id ? "active" : ""}
@@ -869,7 +1213,7 @@ export function AssetWorkspace({
                     aria-selected={kind === id}
                     onClick={() => {
                       setKind(id);
-                      setSelectedId(library.items.find((item) => item.kind === id)?.id ?? null);
+                      setSelectedId(visibleAssets.find((item) => item.kind === id)?.id ?? null);
                       setPromptPreview(null);
                       setPreviewImageId(null);
                       setLightboxOpen(false);
@@ -881,34 +1225,39 @@ export function AssetWorkspace({
                 );
               })}
             </div>
-            <details className="asset-manual-actions"><summary>高级：单项编辑与手动生产</summary>
+            <details className="asset-manual-actions" open><summary>核对清单与手动制作</summary>
             <div className="asset-toolbar-actions">
               <span className={libraryCurrent ? "asset-version current" : "asset-version stale"}>
                 {libraryCurrent ? "与当前剧本/分镜同步" : "剧本或分镜已变化，请重新整理"}
               </span>
-              <button className="button secondary compact" type="button" disabled={extracting || dirty} onClick={handleExtract}>
+              <button className="button secondary compact" type="button" disabled={extracting || dirty || hasDrafts} onClick={handleExtract}>
                 {extracting ? <LoaderCircle className="spinning" size={15} /> : <RefreshCw size={15} />}
                 重新整理
               </button>
+              {!focus&&<>
               <button
                 className="button secondary compact"
                 type="button"
-                disabled={enriching || !library.items.length}
-                onClick={() => void handleEnrichAllAssets()}
+                disabled={enriching || dirty || hasDrafts || !library.items.length}
+                onClick={() => {
+                  if (window.confirm("将调用文本模型重写全部资产的说明、特征、连续性约束和提示词，并恢复为待确认。会消耗文本额度，结果需要手动保存。继续吗？")) void handleEnrichAllAssets();
+                }}
                 title="调用文本模型完善全部角色、场景和道具资产卡；所有资产恢复待确认，参考图保留，不会调用生图模型"
               >
                 {enriching ? <LoaderCircle className="spinning" size={15} /> : <Sparkles size={15} />}
-                {enriching ? `AI 正在完善 ${library.items.length} 项…` : `AI 完善全部资产卡 ${library.items.length}`}
+                {enriching ? `AI 正在完善 ${library.items.length} 项…` : `AI 完善 ${library.items.length} 项资产卡（消耗文本额度）`}
               </button>
               <button
                 className="button secondary compact"
                 type="button"
                 disabled={!stalePromptCount}
-                onClick={handleApplyAllPrompts}
-                title="按当前视觉标准和朝代重编人物、场景与物品提示词；所有资产会恢复为待确认"
+                onClick={() => {
+                  if (window.confirm("将重编 " + stalePromptCount + " 项过期提示词，替换这些项目的手写提示词并恢复为待确认。当前标准下的其他提示词保持不变。继续吗？")) handleApplyAllPrompts();
+                }}
+                title="按当前视觉标准和朝代重编过期提示词，涉及的资产会恢复为待确认"
               >
                 <Sparkles size={15} />
-                {stalePromptCount ? `重编全部提示词 ${stalePromptCount}` : "提示词已是当前标准"}
+                {stalePromptCount ? `重编过期提示词 ${stalePromptCount}` : "提示词已是当前标准"}
               </button>
               <button
                 className="button secondary compact"
@@ -920,15 +1269,17 @@ export function AssetWorkspace({
                 <ListChecks size={15} />
                 {batchPlan?.current ? `生产清单 ${batchPlan.items.length}` : "批量生产预检"}
               </button>
+              </>}
               <button className="button primary compact" type="button" disabled={!dirty || saving} onClick={handleSave}>
                 {saving ? <LoaderCircle className="spinning" size={15} /> : <Save size={15} />}
                 {saving ? "保存中" : "保存资产"}
               </button>
             </div>
             </details>
-          </section>
+          </section>}
 
-          <section inert={automationBusy} className="asset-standard-panel" aria-labelledby="asset-standard-title">
+          {!focus&&!visit&&<>
+          <section inert={automationBusy || writing} className="asset-standard-panel" aria-labelledby="asset-standard-title">
             <header>
               <div>
                 <Palette size={18} />
@@ -986,7 +1337,7 @@ export function AssetWorkspace({
                 </div>
               )}
             </div>
-            <footer>一键制作会先自动保存当前画风与时代设置；已有图片保留，单项调整可在高级操作中进行。</footer>
+            <footer>修改画风或时代后请先保存，再在图册中选择要生成的资产。</footer>
           </section>
 
           <section className="asset-summary">
@@ -995,6 +1346,8 @@ export function AssetWorkspace({
             <div><span>待完善</span><strong>{library.items.length - confirmedCount}</strong></div>
             <div><span>已有参考图</span><strong>{generatedCount}</strong></div>
             <p>
+              {watchBatch && batchReadError && "进度暂时不可用，正在重新读取，请勿重复生成。"}
+              {latestBatchActive > 0 && (dirty || hasDrafts) && "有未保存的编辑，暂缓刷新图片。"}
               {latestBatchTasks.length
                 ? `最近批次 ${latestBatchTasks.length} 项：已完成 ${latestBatchCompleted}，执行中 ${latestBatchActive}，待处理 ${latestBatchNeedsAction}。`
                 : batchPlan?.current
@@ -1002,16 +1355,51 @@ export function AssetWorkspace({
                 : batchPlan
                   ? "已有生产清单因资产发生变化而过期，请重新审查确认。"
                   : imageModelConfigured
-                    ? "图像模型已配置；点击上方一键按钮即可自动准备并生成，无需逐项确认。"
-                    : "图像模型尚未配置，请先前往 API 设置。"}
+                    ? "在分集资产总览中可单独生图、勾选多张或选择一集补图。"
+                    : "图像服务暂不可用，请联系管理员。"}
             </p>
           </section>
 
 
+          </>}
+          {visit&&onChoosePhoto&&selectedItem&&selectedItem.referenceImages.length>0&&<section
+            className="av-picker" aria-label="仅本组选图" inert={writing||automationBusy}>
+            <div className="av-strip">
+              {selectedItem.referenceImages.map((image,i)=>{
+                const missing=imageCheck?.missingHistory?.includes(image.id)||(image.id===primaryImage?.id&&missingPrimary);
+                const label="V"+(i+1)+" · "+(image.stateLabel||"资产卡");
+                return <button type="button" key={image.id} disabled={checking||missing}
+                  aria-pressed={previewImage?.id===image.id} onClick={()=>setPreviewImageId(image.id)}>
+                  {checking||missing?<ImageOff size={22}/>:<img src={images.preview(image.url)} alt="" loading="lazy"/>}
+                  <span>{label}</span>
+                  <small>{missing?"文件缺失":checking?"核对中":image.id===visit.imageId?"本组原选":image.id===primaryImage?.id?"全剧主图":"可预览"}</small>
+                </button>
+              })}
+            </div>
+            <div className="av-actions">
+              {previewImage&&!unavailable&&<button type="button" className="button secondary compact" onClick={()=>setLightboxOpen(true)}>放大查看</button>}
+              {previewImage&&<button type="button" className="button primary compact"
+                disabled={!!unavailable||selectedItem.status!=="confirmed"||dirty||hasDrafts||visit.imageId===previewImage.id}
+                onClick={()=>onChoosePhoto({imageId:previewImage.id,label:"V"+previewVersion+" · "+(previewImage.stateLabel||"资产卡"),libraryVersion:library.updatedAt})}>
+                仅本组选用 V{previewVersion} 并返回
+              </button>}
+              <span>{dirty||hasDrafts?"请先保存资产修改并处理状态图草稿。":selectedItem.status!=="confirmed"?"请先确认并保存该资产。":
+                "仅更改视频页临时选图。"+(visit.selected?"":"本组保持未勾选。")}</span>
+            </div>
+          </section>}
           {notice ? <div className="asset-notice">{notice}</div> : null}
 
-          <section className="asset-workspace" inert={automationBusy}>
-            <aside className="asset-catalog" aria-label={`${KIND_META[kind].label}资产列表`}>
+          {hasDrafts && <section className="asset-notice" inert={automationBusy || writing} aria-label="待处理的状态图草稿">
+            <strong>本页暂存的状态图草稿</strong>
+            <p>草稿仅供本次编辑。可切回对应资产继续填写，或清空草稿后进入下一步。</p>
+            <div className="dr-actions">{library.items.filter(item=>stateDrafts[item.id]).map(item=>
+              <button key={item.id} className="button secondary compact" onClick={()=>{
+                setKind(item.kind); setSelectedId(item.id); setPreviewImageId(null); setPromptPreview(null);
+                requestAnimationFrame(()=>document.querySelector<HTMLInputElement>(".asset-state-builder input")?.focus());
+              }}>{item.name}</button>)}</div>
+          </section>}
+          <section className={visit?"asset-workspace av-only":"asset-workspace"} inert={automationBusy || writing}>
+            {!visit&&<aside className="asset-catalog" aria-label={`${KIND_META[kind].label}资产列表`}>
               <header>
                 <h2>{KIND_META[kind].label}资产</h2>
                 <span>{filteredItems.length} 项</span>
@@ -1039,10 +1427,10 @@ export function AssetWorkspace({
                   );
                 })}
               </div>
-            </aside>
+            </aside>}
 
             {selectedItem ? (
-              <article className="asset-editor">
+              <article className="asset-editor" ref={editor} tabIndex={-1}>
                 <header>
                   <div>
                     <span>{KIND_META[selectedItem.kind].label}资产</span>
@@ -1058,6 +1446,14 @@ export function AssetWorkspace({
                   </button>
                 </header>
 
+                {imageCheck && <div className="da-editor-hint">
+                  <span>{imageAdvice(selectedItem,imageCheck)}</span>
+                  {visit?<button type="button" className="text-action" onClick={images.retry}>重新核对图片</button>:
+                  <button className="text-action" type="button" onClick={()=>{
+                    gallery.current?.querySelector<HTMLButtonElement>(".da-toggle")?.focus({preventScroll:true});
+                    gallery.current?.scrollIntoView({block:"start"});
+                  }}>返回分集总览 ↑</button>}
+                </div>}
                 <div className="asset-source-strip">
                   <span>出现场次</span>
                   <p>{selectedItem.appearances.join("、") || "暂无"}</p>
@@ -1095,14 +1491,19 @@ export function AssetWorkspace({
                 </div>
 
                 <footer className="asset-generation-state">
-                  {previewImage ? (
+                  {previewImage && !unavailable ? (
                     <button
                       className="asset-reference-preview"
                       type="button"
                       aria-label={`打开${selectedItem.name}参考图版本 ${previewVersion} 大图预览`}
                       onClick={() => setLightboxOpen(true)}
                     >
-                      <img src={previewImage.url} alt={`${selectedItem.name}参考图版本 ${previewVersion}`} />
+                      <img key={previewImage.id} src={images.preview(previewImage.url)} alt={`${selectedItem.name}参考图版本 ${previewVersion}`}
+                        onLoad={event => {
+                          if (singleCharacter && previewImage.role === "asset-card") {
+                            setReport({id: previewImage.id, ...inspectCard(event.currentTarget)});
+                          }
+                        }} />
                       <span className={previewImage.id === primaryImage?.id ? "primary" : ""}>
                         {previewImage.id === primaryImage?.id ? "主参考图" : `版本 V${previewVersion}`}
                       </span>
@@ -1118,7 +1519,7 @@ export function AssetWorkspace({
                       : "参考图尚未生成"}</strong>
                     {previewImage ? (
                       <p>
-                        {selectedItem.referenceImages.length} 个版本 · {previewImage.aspectRatio} · {previewImage.resolution}
+                        {selectedItem.referenceImages.length} 个版本 · {previewImage.taskId ? previewImage.model : "本地图片"} · {previewImage.aspectRatio} · {previewImage.resolution}
                         {selectedItem.identityMasters.some(
                           (master) => master.id === previewImage.identityReferenceImageId,
                         ) ? " · 继承身份母版" : ""}
@@ -1127,27 +1528,31 @@ export function AssetWorkspace({
                     ) : (
                       <p>{selectedIsCollective
                         ? "群演模式将生成一张 16:9 全身群像，不套用单人资产卡。"
-                        : "确认文字规范并保存后，可调用 TT Image 2.5 生成第一版参考图。"}</p>
+                        : "确认文字规范并保存后，可调用已配置的图像模型生成第一版参考图。"}</p>
                     )}
-                    {!selectedIsCollective && selectedItem.referenceImages.length ? (
-                      <p>{identityMaster
+                    {singleCharacter && selectedItem.referenceImages.length ? (
+                      <p>{missingMaster ? "当前身份母版文件丢失，请先恢复或重建。" : identityMaster
                         ? "身份链已锁定：所有后续剧情状态图只继承这张单人正脸母版。"
-                        : "身份链未建立：整张资产卡包含多张脸，不能继续作为身份参考。请先从当前版本建立正脸母版。"}</p>
+                        : "尚未设置身份母版。生成同一人物的其他状态前，请确认当前图左上区域是清晰正脸，再建立母版。"}</p>
                     ) : null}
-                    {identityMaster ? (
+                    {singleCharacter && identityMaster && !checking && !missingMaster ? (
                       <div className="asset-identity-master">
-                        <img src={identityMaster.url} alt={`${selectedItem.name}身份母版`} />
+                        <img src={images.preview(identityMaster.url)} alt={`${selectedItem.name}身份母版`} />
                         <span><b>当前身份母版</b><small>来源 V{selectedItem.referenceImages.findIndex((image) => image.id === identityMaster.sourceImageId) + 1} · 单张正脸</small></span>
                       </div>
                     ) : null}
+                    {!!imageCheck?.missingHistory?.length && <p>有 {imageCheck.missingHistory.length} 个历史版本文件丢失，已停用对应缩略图。</p>}
                     {selectedItem.referenceImages.length ? (
                       <div className="asset-version-history" aria-label="参考图历史版本">
                         {selectedItem.referenceImages.map((image, index) => {
                           const isPrimary = image.id === primaryImage?.id;
                           const isActive = image.id === previewImage?.id;
+                          const absent = (isPrimary && missingPrimary) || imageCheck?.missingHistory?.includes(image.id);
                           return (
                             <button
                               className={isActive ? "active" : ""}
+                              disabled={checking || absent}
+                              title={absent ? "本地文件丢失" : undefined}
                               type="button"
                               aria-label={`查看版本 ${index + 1}${isPrimary ? "（主参考图）" : ""}`}
                               onClick={() => {
@@ -1156,7 +1561,8 @@ export function AssetWorkspace({
                               }}
                               key={image.id}
                             >
-                              <img src={image.url} alt="" loading="lazy" />
+                              {checking || absent ? <ImageOff size={16}/> :
+                                <img src={images.preview(image.url)} alt="" loading="lazy" />}
                               <span>V{index + 1}</span>
                               {isPrimary ? <Crown size={11} /> : null}
                             </button>
@@ -1164,37 +1570,54 @@ export function AssetWorkspace({
                         })}
                       </div>
                     ) : null}
+                    {selectedItem.kind === "character" && previewImage?.role !== "state" && <small>{singleCharacter
+                      ? "9:16 单人四宫格 · 上 45% 正面与右向 90° 侧面头像 · 下 55% 正背服装，去头留鞋 · 中性灰底"
+                      : "16:9 群体卡 · 同框全身群像"}</small>}
+                    {layout && !unavailable && <strong role="status" style={{color:layout.warn ? "#ffbb91" : undefined}}>
+                      {wrongPortrait.test(previewImage?.prompt ?? "") ? "旧版要求单张全身照，请按模板重绘。" : layout.text}
+                    </strong>}
                   </div>
                   <div className="asset-generation-actions">
-                    {!selectedIsCollective && previewImage ? (
+                    {!visit && selectedItem.primaryReferenceImageId && !selectedItem.identityMasters.length && (!acceptTemplate || singleCharacter)
+                      && (singleCharacter || !promptUsesCurrentStandard(selectedItem, activeStandard)) && (
+                      <button className="button secondary compact" type="button"
+                        disabled={dirty || writing || automationBusy || !imageModelConfigured}
+                        title="按已保存的资料重新生成，不引用原图。检查后再决定是否采用。"
+                        onClick={() => void repairCard()}>
+                        {generatingId === selectedItem.id ? "重绘中…" : "按模板重绘（消耗 1 张）"}
+                      </button>
+                    )}
+                    {singleCharacter && previewImage && !unavailable && !wrongPortrait.test(previewImage.prompt) && !acceptTemplate ? (
                       <button
                         className="button secondary compact"
                         type="button"
                         disabled={dirty || buildingIdentityMaster || Boolean(generatingId)}
-                        onClick={() => void handleCreateIdentityMaster()}
+                        onClick={()=>{
+                          if(!visit||window.confirm("将使用当前版本重建该人物的共用身份母版，可能影响其他镜头。继续吗？"))void handleCreateIdentityMaster();
+                        }}
                         title="只在本机裁切当前版本左上正脸，不调用模型、不消耗额度"
                       >
                         {buildingIdentityMaster ? <LoaderCircle className="spinning" size={15} /> : <ShieldCheck size={15} />}
                         {buildingIdentityMaster ? "正在建立…" : identityMaster ? "重建身份母版" : "建立身份母版"}
                       </button>
                     ) : null}
-                    {previewImage && previewImage.id !== primaryImage?.id ? (
+                    {previewImage && !unavailable && previewImage.id !== primaryImage?.id ? (
                       <button
                         className="button secondary compact"
                         type="button"
-                        disabled={dirty || settingPrimary}
-                        onClick={handleSetPrimary}
+                        disabled={dirty || writing}
+                        onClick={()=>{
+                          if(!visit||window.confirm("将修改全剧共用主图，可能使原生产清单过期。只调整本组可用上方的「仅本组选用」。确定设为全剧主图吗？"))void handleSetPrimary();
+                        }}
                       >
                         {settingPrimary ? <LoaderCircle className="spinning" size={15} /> : <Crown size={15} />}
-                        {settingPrimary ? "正在设置…" : "设为主参考图"}
+                        {settingPrimary ? "正在设置…" : visit?"设为全剧主参考图":acceptTemplate?(layout?.warn?"仍采用此版并确认":"采用此版并确认"):"设为主参考图"}
                       </button>
                     ) : null}
                     {!canGenerateAssetCard ? (
-                      <small>单人角色资产卡只生成一次；后续统一走下方剧情状态图，避免重新选角。</small>
+                      <small>{acceptTemplate ? "请逐格检查，采用后将更新全剧主图。" : "更换服装或表情请用下方剧情状态图。"}</small>
                     ) : !imageModelConfigured ? (
-                      <button className="button secondary compact" type="button" onClick={onOpenApiSettings}>
-                        <ImageIcon size={15} /> 配置图像模型
-                      </button>
+                      <small>请联系管理员启用图像服务</small>
                     ) : (
                       <button
                         className="button primary compact"
@@ -1220,15 +1643,16 @@ export function AssetWorkspace({
                     {generatingId === selectedItem.id ? <small>通常需要 20 秒—2 分钟，请勿重复点击</small> : null}
                   </div>
                 </footer>
-                {!selectedIsCollective && (identityMaster || (selectedItem.kind !== "character" && selectedItem.referenceImages.length > 0)) ? (
-                  <section className="asset-state-builder" aria-label="剧情状态图生成">
+                {!selectedIsCollective && ((!missingMaster && identityMaster) || (selectedItem.kind !== "character" && selectedItem.referenceImages.length > 0)) ? (
+                  <section key={selectedItem.id} className="asset-state-builder" aria-label="剧情状态图生成">
                     <div>
                       <strong>生成新的剧情状态版本，保留旧图</strong>
                       <p>人物继承身份母版；场景、道具继承基准图，只改变本次指定状态。</p>
                     </div>
                     {selectedItem.plannedStates?.length ? <label><span>当前批已登记的状态</span><select aria-label="选择已登记状态" defaultValue="" onChange={(event) => {
                       const planned = selectedItem.plannedStates?.find((item) => item.id === event.target.value);
-                      if (planned) { setStateLabel(planned.label); setStatePrompt(planned.description); }
+                      if (planned) editState(planned.label, planned.description);
+                      event.target.value = "";
                     }}><option value="">请选择，尚未开始生图</option>{selectedItem.plannedStates.map((planned) => <option key={planned.id} value={planned.id}>{planned.label}</option>)}</select></label> : null}
                     <label>
                       <span>状态名称</span>
@@ -1236,7 +1660,7 @@ export function AssetWorkspace({
                         value={stateLabel}
                         maxLength={80}
                         placeholder="例如：寝衣重生状态"
-                        onChange={(event) => setStateLabel(event.target.value)}
+                        onChange={(event) => editState(event.target.value, statePrompt)}
                       />
                     </label>
                     <label>
@@ -1245,15 +1669,16 @@ export function AssetWorkspace({
                         value={statePrompt}
                         maxLength={4000}
                         placeholder="例如：素白寝衣、长发凌乱、病后虚弱，眼神从惊愕转为冷冽，完整全身像"
-                        onChange={(event) => setStatePrompt(event.target.value)}
+                        onChange={(event) => editState(stateLabel, event.target.value)}
                       />
                     </label>
+                    {stateDraft && <button className="button secondary compact" onClick={()=>editState("", "")}>清空本项草稿</button>}
                     <button
                       className="button primary compact"
                       type="button"
-                      disabled={!imageModelConfigured || Boolean(generatingId) || dirty || !stateLabel.trim() || !statePrompt.trim()}
+                      disabled={checking || (singleCharacter ? missingMaster : missingPrimary) || !imageModelConfigured || Boolean(generatingId) || dirty || !stateLabel.trim() || !statePrompt.trim()}
                       onClick={() => void handleGenerateState()}
-                      title={!imageModelConfigured ? "请先配置图像模型" : "本操作会消耗一次生图额度"}
+                      title={!imageModelConfigured ? "请联系管理员启用图像服务" : "本操作会消耗一次生图额度"}
                     >
                       {generatingId === selectedItem.id ? <LoaderCircle className="spinning" size={15} /> : <Sparkles size={15} />}
                       {generatingId === selectedItem.id ? "正在生成…" : "生成状态图（消耗额度）"}
@@ -1261,12 +1686,10 @@ export function AssetWorkspace({
                   </section>
                 ) : null}
                 {promptPreview?.assetId === selectedItem.id ? (
-                  <div
+                  <Modal
                     className="asset-prompt-preview"
-                    role="dialog"
-                    aria-modal="true"
                     aria-labelledby="asset-prompt-preview-title"
-                    onClick={() => setPromptPreview(null)}
+                    onDismiss={() => setPromptPreview(null)}
                   >
                     <div className="asset-prompt-preview-panel" onClick={(event) => event.stopPropagation()}>
                       <header>
@@ -1277,7 +1700,7 @@ export function AssetWorkspace({
                             {promptPreview.compiled.eraLabel ? ` · ${promptPreview.compiled.eraLabel}` : ""}
                           </span>
                         </div>
-                        <button type="button" aria-label="关闭提示词预览" onClick={() => setPromptPreview(null)} autoFocus>
+                        <button type="button" aria-label="关闭提示词预览" onClick={() => setPromptPreview(null)}>
                           <X size={20} />
                         </button>
                       </header>
@@ -1306,15 +1729,13 @@ export function AssetWorkspace({
                         </div>
                       </footer>
                     </div>
-                  </div>
+                  </Modal>
                 ) : null}
-                {lightboxOpen && previewImage ? (
-                  <div
+                {lightboxOpen && previewImage && !unavailable ? (
+                  <Modal
                     className="asset-image-lightbox"
-                    role="dialog"
-                    aria-modal="true"
                     aria-label={`${selectedItem.name}参考图大图预览`}
-                    onClick={() => setLightboxOpen(false)}
+                    onDismiss={() => setLightboxOpen(false)}
                   >
                     <div className="asset-image-lightbox-panel" onClick={(event) => event.stopPropagation()}>
                       <header>
@@ -1322,26 +1743,28 @@ export function AssetWorkspace({
                           <strong>{selectedItem.name} · {previewImage.role === "state" ? previewImage.stateLabel : `资产卡 V${previewVersion}`}</strong>
                           <span>{previewImage.aspectRatio} · {previewImage.resolution} · {previewImage.role === "state" ? "剧情状态图" : "资产卡"}{previewImage.id === primaryImage?.id ? " · 主参考图" : ""}</span>
                         </div>
-                        <button type="button" aria-label="关闭大图预览" onClick={() => setLightboxOpen(false)} autoFocus>
+                        <button type="button" aria-label="关闭大图预览" onClick={() => setLightboxOpen(false)}>
                           <X size={20} />
                         </button>
                       </header>
-                      <img src={previewImage.url} alt={`${selectedItem.name}参考图版本 ${previewVersion} 大图`} />
+                      <img src={images.preview(previewImage.url)} alt={`${selectedItem.name}参考图版本 ${previewVersion} 大图`} />
                     </div>
-                  </div>
+                  </Modal>
                 ) : null}
+                {visit&&<div className="av-footer">
+                  <button className="button secondary compact" type="button" onClick={backToVideo}>返回原镜头</button>
+                  {dirty&&<button className="button primary compact" type="button" onClick={handleSave}>保存修改</button>}
+                </div>}
               </article>
             ) : (
               <div className="asset-no-selection"><Boxes size={28} />当前分类没有资产</div>
             )}
           </section>
           {batchOpen ? (
-            <div
+            <Modal
               className="asset-batch-dialog"
-              role="dialog"
-              aria-modal="true"
               aria-labelledby="asset-batch-title"
-              onClick={() => setBatchOpen(false)}
+              onDismiss={() => { if(!batchSaving && !batchQueueing) setBatchOpen(false); }}
             >
               <div className="asset-batch-panel" onClick={(event) => event.stopPropagation()}>
                 <header>
@@ -1349,7 +1772,7 @@ export function AssetWorkspace({
                     <strong id="asset-batch-title">批量资产生产预检</strong>
                     <span>选择资产、逐项审查提示词并保存生产清单；本步骤不会生成图片。</span>
                   </div>
-                  <button type="button" aria-label="关闭批量生产预检" onClick={() => setBatchOpen(false)} autoFocus>
+                  <button type="button" aria-label="关闭批量生产预检" disabled={batchSaving || batchQueueing} onClick={() => setBatchOpen(false)}>
                     <X size={20} />
                   </button>
                 </header>
@@ -1395,7 +1818,7 @@ export function AssetWorkspace({
                           && promptUsesCurrentStandard(item, activeStandard)
                           && !(
                             item.kind === "character"
-                            && !isCollectiveCharacter(item.kind, item.name)
+                            && !isCollectiveCharacter(item.kind, item.name, item.visualAnchor)
                             && item.referenceImages.length > 0
                           );
                         const selected = batchSelectedIds.includes(item.id);
@@ -1488,9 +1911,9 @@ export function AssetWorkspace({
                     {error ? <span className="asset-batch-error">{error}</span> : null}
                   </div>
                   <div>
-                    <button className="button secondary compact" type="button" onClick={() => setBatchOpen(false)}>关闭</button>
+                    <button className="button secondary compact" type="button" disabled={batchSaving || batchQueueing} onClick={() => setBatchOpen(false)}>关闭</button>
                     {!imageModelConfigured ? (
-                      <button className="button secondary compact" type="button" onClick={onOpenApiSettings}>配置图像模型</button>
+                      <small>请联系管理员启用图像服务</small>
                     ) : (
                       <button
                         className="button primary compact"
@@ -1513,7 +1936,7 @@ export function AssetWorkspace({
                   </div>
                 </footer>
               </div>
-            </div>
+            </Modal>
           ) : null}
         </>
       )}

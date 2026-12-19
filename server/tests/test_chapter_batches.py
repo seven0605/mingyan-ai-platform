@@ -4,6 +4,7 @@ import sqlite3
 from uuid import uuid4
 import httpx
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 
 from server.app import asset_standard_signature, AssetStandardSettings, build_asset_library, ScreenplayPayload, AssetLibraryPayload, AssetItem
 from server.story_analysis import analyze_story
@@ -236,7 +237,7 @@ def test_scene_and_prop_state_generation_references_base_and_retains_old_images(
         with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:
             db.execute("INSERT INTO project_screenplays VALUES(?,?,?,?,?,'approved',?,?)",(project,'synthetic',screenplay.model_dump_json(),source['updatedAt'],source['updatedAt'],source['updatedAt'],source['updatedAt']))
             db.execute('INSERT INTO project_assets VALUES(?,?,?,NULL,?)',(project,library.model_dump_json(),source['updatedAt'],source['updatedAt']))
-        client.put('/api/settings/image-model',json={'baseUrl':'https://images.invalid','model':'user-selected-image','apiKey':'synthetic-test-only'})
+        client.put('/api/settings/image-model', headers=owner_headers(client),json={'baseUrl':'https://images.invalid','model':'user-selected-image','apiKey':'synthetic-test-only'})
         for aid in old_ids:
             response=client.post(prefix+f'/assets/{aid}/images',json={'mode':'state','stateLabel':'本批变化','statePrompt':'出现雨水与破损'})
             assert response.status_code==200,response.text

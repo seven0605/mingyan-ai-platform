@@ -8,6 +8,7 @@ import threading
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 from server.app import AssetItem,AssetStandardSettings,asset_standard_signature,is_collective_character,asset_aspect_ratio
 from server.asset_auto_prompt import compile_auto_prompt
 from server.tests.test_longform import Model,app_for,configure,seed,prepare,confirm_outline,revision
@@ -19,6 +20,8 @@ class AssetsModel(Model):
     def __init__(self):
         super().__init__();self.text_batches=[];self.submissions=[];self.fail_text_batch=0;self.interrupt_status=False;self.block=None;self.started=None
     def respond(self,request):
+        if request.url.path.endswith('/models'):
+            return httpx.Response(200,json={'data':[{'id':'user-selected-image'}]})
         if request.url.path.endswith('/media/generate'):
             self.submissions.append(json.loads(request.content));return httpx.Response(200,json={'data':{'task_id':f'mock-{len(self.submissions)}'}})
         if request.url.path.endswith('/media/status'):
@@ -40,7 +43,7 @@ class AssetsModel(Model):
 
 
 def image_config(client):
-    response=client.put('/api/settings/image-model',json={'baseUrl':'https://images.example.invalid/v1','model':'user-selected-image','apiKey':'synthetic-test-only','concurrency':2})
+    response=client.put('/api/settings/image-model', headers=owner_headers(client),json={'baseUrl':'https://images.example.invalid/v1','model':'user-selected-image','apiKey':'synthetic-test-only','concurrency':2})
     assert response.status_code==200,response.text
 
 
@@ -180,3 +183,48 @@ def test_completed_card_fields_are_inherited_without_paid_enrichment(tmp_path):
         assert state['status']=='completed' and not model.text_batches
         saved=client.get(prefix+'/assets').json()['items'][0]
         assert all(saved[field]==item[field] for field in ['description','visualAnchor','continuityNotes'])
+
+
+def test_scoped_generation_shared_assets_and_single(tmp_path):
+    model=AssetsModel()
+    with TestClient(app_for(tmp_path,model)) as client:
+        prefix,lib=seed_assets(client,4);image_config(client)
+        for item,numbers in zip(lib['items'],[[1,2],[1],[2],[10]]):
+            item['appearances']=[f'第 {n} 集 · 第 1 场' for n in numbers]
+        lib=client.put(prefix+'/assets',json=lib).json()
+        a,b,c,d=[x['id'] for x in lib['items']]
+        path=prefix+'/assets/automation'
+        def submit(lib,ids,**kw):
+            return client.post(path,json=dict(expectedUpdatedAt=lib['updatedAt'],assetIds=ids,**kw))
+        for ids in [None,[],[a,a],[a,'unknown'],[a,c],[d]]:
+            assert submit(lib,ids,episodeNumber=1).status_code in (409,422)
+        assert client.post(path,json={'assetId':a}).status_code==422
+        assert client.post(path,json={'assetIds':[a]}).status_code==422
+        assert not model.text_batches and not model.submissions
+        assert submit(lib,[a]).status_code==200
+        assert submit(lib,[b]).status_code==409
+        updated=client.get(prefix+'/assets').json()
+        assert updated['items'][1:]==lib['items'][1:]
+        assert submit(updated,[a,b],episodeNumber=1).status_code==200
+        state=client.get(path).json()
+        assert state['assetIds']==[b] and state['existingKept']==1
+        updated=client.get(prefix+'/assets').json()
+        assert submit(updated,[a,b],episodeNumber=1).json()['total']==0
+        assert submit(updated,[a,c],episodeNumber=2).status_code==200
+        assert [it['id'] for group in model.text_batches for it in group]==[a,b,c]
+        assert len(model.submissions)==3
+        assert client.get(prefix+'/assets').json()['items'][3]==lib['items'][3]
+
+
+def test_narrow_after_failed_full_run(tmp_path):
+    model=AssetsModel();model.fail_text_batch=1
+    with TestClient(app_for(tmp_path,model)) as client:
+        prefix,lib=seed_assets(client,5);image_config(client)
+        assert start(client,prefix,lib)['status']=='failed'
+        lib=client.get(prefix+'/assets').json()
+        ids=[lib['items'][2]['id'],lib['items'][4]['id']]
+        path=prefix+'/assets/automation'
+        assert client.post(path,json=dict(expectedUpdatedAt=lib['updatedAt'],assetIds=ids)).status_code==200
+        state=client.get(path).json()
+        assert state['assetIds']==ids and state['completed']==2 and len(model.submissions)==2
+        assert [x['id'] for x in model.text_batches[-1]]==ids

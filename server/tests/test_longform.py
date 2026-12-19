@@ -7,9 +7,11 @@ import threading
 
 import httpx
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 import pytest
 
-from server.app import create_app, split_source_into_episode_segments
+from server.app import split_source_into_episode_segments
+from server.tests.legacy_boards import create_fixture_app
 from server.chapters import CHAPTER_HEADING, chapter_index, source_chunks, episode_ranges
 from server.story_analysis import split_chapters
 
@@ -81,7 +83,7 @@ def episode(number, ref, seconds=60):
 
 
 def app_for(path, model):
-    return create_app(data_dir=path, static_dir=Path('/missing'), credential_store=Store(),
+    return create_fixture_app(data_dir=path, static_dir=Path('/missing'), credential_store=Store(),
                       model_transport=httpx.MockTransport(model.respond))
 
 
@@ -96,7 +98,7 @@ def seed(client, content, count=3):
 
 
 def configure(client):
-    assert client.put('/api/settings/text-model', json={'baseUrl': 'https://text.example.invalid',
+    assert client.put('/api/settings/text-model', headers=owner_headers(client), json={'baseUrl': 'https://text.example.invalid',
              'model': 'user-selected-text', 'apiKey': 'synthetic-test-only'}).status_code == 200
 
 
@@ -269,7 +271,7 @@ def test_parallel_advance_calls_do_not_double_submit(tmp_path):
 
 
 def test_shared_frontend_backend_chapter_fixtures():
-    cases = json.loads((Path(__file__).parent / 'fixtures/chapters.json').read_text())
+    cases = json.loads((Path(__file__).parent / 'fixtures/chapters.json').read_text(encoding='utf-8'))
     for case in cases:
         assert len(CHAPTER_HEADING.findall(case['text'])) == case['count'], case['text']
 

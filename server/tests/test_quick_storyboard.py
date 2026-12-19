@@ -3,7 +3,7 @@ import json
 from fastapi.testclient import TestClient
 
 from server.app import ScreenplayEpisode, storyboard_group_blueprints, StoryboardGroup, StoryboardPayload, validate_storyboard_structure
-from server.quick_storyboard import compile_quick_groups
+from server.tests.legacy_boards import compile_quick_groups
 from server.tests.test_longform import app_for, episode, revision
 from server.tests.test_quick_draft import DirectModel, start_direct
 

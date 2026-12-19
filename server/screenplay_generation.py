@@ -8,14 +8,15 @@ from typing import Any
 
 def canonical_source_reference(value: str, allowed: list[str]) -> str | None:
     def normalize(text):
-        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text).lstrip("\ufeff")).casefold()
+        key = re.sub(r"[\s\ufeff\u200b\u2060]+", "", unicodedata.normalize("NFKC", text)).casefold()
+        return key.strip('#*【】[]「」《》“”"').translate(str.maketrans({'—':'-', '–':'-', '：':':'}))
     if value in allowed:
         return value
     key = normalize(value)
     matches = [ref for ref in allowed if normalize(ref) == key]
     # A bare chapter number is safe to expand only if it names ONE allowed chapter.
-    if not matches and re.fullmatch(r"(?:第[0-9零〇一二三四五六七八九十百千万两]+[章节回卷部]|chapter[0-9]+)", key):
-        matches = [ref for ref in allowed if normalize(ref).startswith(key)]
+    if not matches and re.fullmatch(r"(?:第[0-9零〇一二三四五六七八九十百千万两]+[章节節回卷部集幕场場话話篇]|(?:chapter|episode|ep|scene|act)\.?[0-9]+)", key):
+        matches = [ref for ref in allowed if re.match(re.escape(key) + r"(?![0-9])", normalize(ref))]
     return matches[0] if len(matches) == 1 else None
 
 

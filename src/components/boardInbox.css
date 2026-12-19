@@ -1,0 +1,43 @@
+.bi-panel {margin:0 0 24px;overflow:hidden;border:1px solid #37384e;border-radius:14px;background:#171823}
+.bi-panel header,.bi-panel h2,.bi-name,.bi-progress,.bi-state,.bi-open {display:flex;align-items:center;gap:10px}
+.bi-panel header {padding:11px 16px 11px 21px;background:linear-gradient(100deg,#27263f,#1b1c2b);color:#b2b3cd;font-size:13px}
+.bi-panel header h2 {margin:0;color:#f4f1ff;font-weight:600;font-size:16px}
+.bi-panel h2 svg {color:#beb6ff}
+.bi-panel header>span {margin-left:auto}
+.bi-panel header button {padding:7px;border-radius:7px}
+.bi-panel header button:hover,.bi-panel .bi-expand:hover {background:#ffffff0e;color:white}
+.bi-panel .bi-item {display:grid;width:100%;grid-template-columns:minmax(0,1.05fr) minmax(166px,.85fr) minmax(230px,1fr) auto;
+  gap:clamp(15px,2.5cqw,44px);padding:18px 21px;border-top:1px solid #303143;text-align:left;font-size:14px}
+.bi-panel .bi-item:hover,.bi-panel .bi-item:focus-visible {background:#202131}
+.bi-name {min-width:0;gap:8px}
+.bi-name strong {font-weight:600;font-size:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bi-name small {color:#a1a6bc;font-variant-numeric:tabular-nums}
+.bi-progress {flex-direction:column;align-items:stretch;gap:7px;color:#d8d8ea;font-size:13px;font-variant-numeric:tabular-nums}
+.bi-progress progress {display:block;appearance:none;height:5px;width:100%;border:0;border-radius:4px;overflow:hidden;background:#414257}
+.bi-progress progress::-webkit-progress-bar {background:#414257}
+.bi-progress progress::-webkit-progress-value {background:#a396ff;border-radius:4px}
+.bi-progress progress::-moz-progress-bar {background:#a396ff}
+.bi-state {flex-wrap:wrap;gap:6px 11px;font-size:13px;color:#d0d2e1}
+.bi-state b {padding:3px 8px;border-radius:6px;font-size:12px;font-weight:550;background:#472e28;color:#ffbc9c}
+.bi-item:is([data-state=paused],[data-state=running],[data-state=retaking]) b {background:#312e50;color:#c9c1ff}
+.bi-item[data-state=ready] b {background:#193c36;color:#8be4c7}
+.bi-open {gap:4px;color:#cbc4ff;justify-self:end;font-weight:550}
+.bi-item:hover .bi-open {color:white}
+.bi-panel .bi-expand {padding:10px;width:100%;border-top:1px solid #303143;color:#c9c3ff;font-size:13px}
+@container projects (max-width:900px) {
+  .bi-panel .bi-item {grid-template-columns:minmax(0,1fr) auto;gap:12px 8px}
+  .bi-progress {grid-area:2/1/3/-1}
+  .bi-state {grid-area:3/1/4/-1}
+}
+@container projects (max-width:580px) {
+  .bi-panel {margin-bottom:16px}
+  .bi-panel header {gap:3px;padding:8px 6px 8px 13px;font-size:12px}
+  .bi-panel header h2 {font-size:14px;gap:6px}
+  .bi-panel .bi-item {padding:13px 12px;font-size:13px}
+  .bi-name strong {font-size:15px}
+  .bi-open {gap:1px}
+}
+@container projects (max-width:350px) {
+  .bi-panel header h2 svg {display:none}
+  .bi-name {display:grid;gap:2px}
+}

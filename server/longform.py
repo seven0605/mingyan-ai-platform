@@ -10,6 +10,7 @@ import json
 import sqlite3
 import threading
 from contextvars import ContextVar
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import uuid4
@@ -19,11 +20,11 @@ from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints, ValidationError, field_validator
 
 from server.character_catalog import (CharacterFinding, CharacterReply, CHARACTER_INSTRUCTION,
-    initialize_catalog, evidence_issues, store_findings, catalog_stats, missing_batch,
+    initialize_catalog, evidence_issues, excerpt_suggestion, store_findings, append_findings, catalog_stats, missing_batch,
     copy_catalog, list_characters, character_detail, relevant_characters)
 from server.batch_assets import (AssetObservation, ASSET_INSTRUCTION, initialize_batch_assets, store_observations, ready_choices, copy_observations, register_batch_asset_routes)
 from server.chapters import chapter_index, episode_ranges, source_chunks, source_scope_issue, require_narrative
-from server.screenplay_generation import build_screenplay_episode_messages
+from server.screenplay_generation import build_screenplay_episode_messages, canonical_source_reference
 from server.quick_draft import direct_ranges, direct_messages, direct_entries
 from server.model_reply import ModelReplyError, retain_chat_response, decode_chat_response, text_content
 
@@ -90,6 +91,47 @@ class BatchUnderstanding(BaseModel):
     digest: Digest
     characters: list[CharacterFinding]
     assets: list[AssetObservation]
+
+
+def batch_review_enabled(state):
+    return state["settings"].get("workflow") == "chapter-batches"
+
+
+def review_blocks(review):
+    return bool(review and not (review.get("deferred") or review.get("assetsOnly")))
+
+
+def separate_evidence(data, text, issues):
+    """Keep grounded rows; never manufacture or loosen a quote to fill a gap.
+
+    A second bad citation cannot invalidate a literal, named citation. The
+    original reply stays in the journal/review for audit. Revalidate the
+    trimmed row, including name, aliases and at least one named literal span.
+    """
+    held = {"characters": [], "assets": []}
+    remaining = []
+    grouped = {}
+    for issue in issues:
+        grouped.setdefault((issue["category"], issue["index"]), []).append(issue)
+    for category in held:
+        accepted = []
+        for index, row in enumerate(data[category]):
+            problems = grouped.get((category, index), [])
+            if not problems:
+                accepted.append(row)
+                continue
+            bad = {int(i["field"].split(".")[1]) for i in problems if i["field"].startswith("evidence.")}
+            quotes = [q for j, q in enumerate(row["evidence"]) if j not in bad]
+            if bad and quotes:
+                trimmed = dict(row, evidence=quotes)
+                if not evidence_issues([trimmed], text, category):
+                    accepted.append(trimmed)
+                    continue
+            pos = len(held[category])
+            held[category].append(row)
+            remaining.extend(dict(i, index=pos) for i in problems)
+        data[category] = accepted
+    return held, remaining
 
 
 class OutlineItem(BaseModel):
@@ -226,6 +268,7 @@ class Publication(Revision):
 
 
 class EvidenceReview(Revision):
+    deferUnverified: bool = False
     reviewId: str
     reviewVersion: int
     characters: list[CharacterFinding]
@@ -379,13 +422,20 @@ def register_longform_routes(application, database_path, connect, credentials, t
             raise HTTPException(409, issue)
         return source, state
 
-    def pending_review(connection, state):
+    def pending_reviews(connection, state):
         rows = connection.execute("SELECT payload FROM project_longform_evidence_reviews WHERE run_id=? AND status='pending' ORDER BY rowid",
-                                  (state['runId'],)).fetchall()
-        reviews = [json.loads(row['payload']) for row in rows]
-        return next((review for review in reviews if not review.get('assetsOnly')), reviews[0] if reviews else None)
+                                  (state['runId'],))
+        return sorted((json.loads(row['payload']) for row in rows), key=lambda r: not review_blocks(r))
 
-    def view(state, source, connection):
+    def selected_review(reviews, requested=None):
+        if requested is None:
+            return reviews[0] if reviews else None
+        for review in reviews:
+            if review['reviewId'] == requested:
+                return review
+        raise HTTPException(409, '待复核结果已更新，请刷新进度后继续')
+
+    def view(state, source, connection, review_id=None):
         result = {k: v for k, v in state.items() if k not in {"digests", "reducePending", "reduceNext", "revisions", "publications"}}
         result["stale"] = state["sourceHash"] != source_hash(source)
         result['sourceScopeIssue'] = source_scope_issue(source['content'], state) if not result['stale'] else None
@@ -400,15 +450,60 @@ def register_longform_routes(application, database_path, connect, credentials, t
         result['bibleProgress'] = (dict(total=max(0, len(state['digests']) - 1),
             completed=max(0, len(state['digests']) - len(state['reducePending']) - len(state['reduceNext'])))
             if state['phase'] == 'bible' else None)
-        review = pending_review(connection, state)
-        result['pendingReviewCount'] = connection.execute("SELECT COUNT(*) FROM project_longform_evidence_reviews WHERE run_id=? AND status='pending'", (state['runId'],)).fetchone()[0]
+        reviews = pending_reviews(connection, state)
+        review = selected_review(reviews, review_id)
+        result['pendingReviewCount'] = len(reviews)
+        result['reviewQueue'] = [dict(reviewId=r['reviewId'], title=r['chunk']['title'],
+                                      index=r['chunk']['index'], characters=len(r['data']['characters']),
+                                      assets=len(r['data'].get('assets', [])))
+                                 for r in reviews if not review_blocks(r)]
         result['pendingReview'] = ({k: v for k, v in review.items() if k != 'original'} if review else None)
         if review:
             chunk = review['chunk']
             retained = connection.execute('SELECT content FROM project_source_versions WHERE project_id=? AND source_hash=?',
                                           (state['projectId'], state['sourceHash'])).fetchone()
             original_source = retained['content'] if retained else source['content']
-            result['pendingReview']['source'] = original_source[chunk['start']:chunk['end']]
+            text = original_source[chunk['start']:chunk['end']]
+            result['pendingReview']['source'] = text
+            if (review_blocks(review) and batch_review_enabled(state) and not review['charactersOnly']
+                    and not result['stale'] and not result['sourceScopeIssue'] and state['phase']=='analysis'
+                    and len(state['digests']) < len(state['chunks']) and state['chunks'][len(state['digests'])] == chunk):
+                # Never mutate an existing run on GET. Offer a local-only import.
+                trial = deepcopy(review['data'])
+                held, _ = separate_evidence(trial, text, check_understanding(trial, text, False))
+                result['pendingReview']['importPreview'] = dict(
+                    characters=len(trial['characters']), assets=len(trial['assets']),
+                    heldCharacters=len(held['characters']), heldAssets=len(held['assets']))
+            # Older runs can have blocked on model-added quotation marks.
+            # Preview on a copy. PUT still checks versions and every finding.
+            if not result['stale'] and not result['sourceScopeIssue'] and review['issues']:
+                pending = result['pendingReview']
+                preview = deepcopy(review['data'])
+                remaining = check_understanding(preview, text, review['charactersOnly'])
+                if not remaining and preview != review['data']:
+                    pending['canNormalizeQuotes'] = True
+                    # Display the exact recovered span in a deferred review.
+                    # The retained reply stays untouched until an explicit save.
+                    if not review_blocks(review):
+                        pending['data'] = preview
+                elif remaining:
+                    pending['issues'] = remaining
+                    pending['normalizedCount'] = sum(
+                        a != b for category in ('characters', 'assets')
+                        for raw, corrected in zip(review['data'].get(category, []), preview.get(category, []))
+                        for a, b in zip(raw['evidence'], corrected['evidence']))
+                    # A suggested text change is never part of validation. The
+                    # user compares it and explicitly submits the chosen words.
+                    if len(remaining) == 1 and remaining[0]['field'].startswith('evidence.'):
+                        item = remaining[0]
+                        index = int(item['field'].split('.')[1])
+                        quotes = preview[item['category']][item['index']]['evidence']
+                        proposed = excerpt_suggestion(quotes[index], text)
+                        if proposed:
+                            quotes[index] = proposed
+                            if not check_understanding(preview, text, review['charactersOnly']):
+                                pending['suggestion'] = dict(category=item['category'], index=item['index'],
+                                                             quoteIndex=index, text=proposed)
         result.pop("chunks", None)
         reply = connection.execute('SELECT id,response,status,error_code,created_at FROM longform_reply_journal '
             'WHERE project_id=? AND run_id=? AND revision=? ORDER BY rowid DESC LIMIT 1',
@@ -417,7 +512,8 @@ def register_longform_routes(application, database_path, connect, credentials, t
             retained = json.loads(reply['response'])
             result['replyRecovery'] = dict(replyId=reply['id'], status=reply['status'], errorCode=reply['error_code'],
                 finishReason=retained.get('finishReason'), characters=len(text_content(retained.get('content'))),
-                canReparse=reply['status'] != 'http_error', savedAt=reply['created_at'])
+                canReparse=reply['status'] != 'http_error' and not review_blocks(review),
+                savedAt=reply['created_at'])
         return result
 
     def persist(connection, state):
@@ -553,8 +649,8 @@ def register_longform_routes(application, database_path, connect, credentials, t
 
     def understand_batch(source, chunk, state, request, characters_only=False):
         with connect(database_path) as connection:
-            review = pending_review(connection, state)
-            if review and not review.get('assetsOnly'):
+            review = selected_review(pending_reviews(connection, state))
+            if review_blocks(review):
                 raise HTTPException(409, '本批已有待复核结果，请先修正依据并本地保存，不会重复调用文本模型')
         text = source["content"][chunk["start"]:chunk["end"]]
         if characters_only:
@@ -567,24 +663,27 @@ def register_longform_routes(application, database_path, connect, credentials, t
                     'digest是小于7000字符的改编摘要，不是全书人物表。characters字段必须与digest同级，'
                     '逐项保留本批全部可识别人物，不得用前16名、40名或主角名单替代。')
             reply_type = BatchUnderstanding
+        if state["settings"].get("sourceKind") == "script":
+            task += "这是剧本。区分集号、场号、场景、说话人、对白、动作与括号内的表演提示，不把提示当台词。"
         data, model = ask(task, {"task": "分章人物枚举" if characters_only else "分章理解与人物枚举",
                                 "batch": chunk, "source": text}, reply_type, cache_scope=state)
         original = json.loads(encoded(data))
         issues = check_understanding(data, text, characters_only)
         review = None
         if issues:
+            deferred = not characters_only and batch_review_enabled(state)
             assets_only = not characters_only and all(issue['category'] == 'assets' for issue in issues)
             review_data = data
             review_issues = issues
-            if assets_only:
-                invalid = sorted({issue['index'] for issue in issues})
-                review_data = dict(characters=[], assets=[data['assets'][i] for i in invalid])
-                review_issues = [{**issue, 'index': invalid.index(issue['index'])} for issue in issues]
-                data['assets'] = [asset for i, asset in enumerate(data['assets']) if i not in invalid]
+            if deferred or assets_only:
+                review_data, review_issues = separate_evidence(data, text, issues)
+                assets_only = not review_data['characters']
+                if not review_issues:
+                    return data, model, None
             review = dict(reviewId=str(uuid4()), reviewVersion=0, chunk=chunk, charactersOnly=characters_only,
-                          assetsOnly=assets_only, data=review_data, original=original, issues=review_issues,
+                          assetsOnly=assets_only, deferred=deferred, data=review_data, original=original, issues=review_issues,
                           model=model, savedAt=stamp())
-            if not assets_only:
+            if review_blocks(review):
                 with connect(database_path) as connection:
                     connection.execute('BEGIN IMMEDIATE')
                     current(connection, state['projectId'], request)
@@ -604,11 +703,18 @@ def register_longform_routes(application, database_path, connect, credentials, t
                     targetSeconds=episode.targetSeconds, episodeCount=1,
                     episodes=[episode.model_copy(update={"episodeNumber": 1})], continuityNotes=[])
             validate_structure(single)
-            allowed = set(state["ranges"][number - 1]["sourceRefs"])
-            for scene in episode.scenes:
-                refs = scene.sourceRefs + [beat.sourceRef for beat in scene.beats]
-                if any(ref not in allowed for ref in refs):
+            allowed = state["ranges"][number - 1]["sourceRefs"]
+
+            def resolve(ref):
+                actual = canonical_source_reference(ref, allowed)
+                if not actual:
                     raise ValueError("章节依据超出当前范围")
+                return actual
+
+            for scene in episode.scenes:
+                scene.sourceRefs = [resolve(ref) for ref in scene.sourceRefs]
+                for beat in scene.beats:
+                    beat.sourceRef = resolve(beat.sourceRef)
             episode.sourceRange = state["ranges"][number - 1]["sourceRange"]
             # AI/user edits never self-certify fidelity.
             episode.fidelityStatus = "unchecked"
@@ -620,11 +726,11 @@ def register_longform_routes(application, database_path, connect, credentials, t
             raise HTTPException(422, f"本集结构或原文依据无效：{error}；已完成进度保留") from error
 
     @application.get("/api/projects/{project_id}/longform")
-    def get_longform(project_id: str):
+    def get_longform(project_id: str, reviewId: str | None = None):
         with connect(database_path) as connection:
             source = source_for(connection, project_id)
             state = latest_run(connection, project_id)
-            return view(state, source, connection) if state else None
+            return view(state, source, connection, reviewId) if state else None
 
     def make_run(source, project_id, setup, previous=None):
         all_chapters = chapter_index(source["content"])
@@ -819,39 +925,59 @@ def register_longform_routes(application, database_path, connect, credentials, t
             with connect(database_path) as connection:
                 connection.execute('BEGIN IMMEDIATE')
                 source, state = current(connection, project_id, request)
-                review = pending_review(connection, state)
+                review = selected_review(pending_reviews(connection, state), request.reviewId)
                 if not review or review['reviewId'] != request.reviewId or review['reviewVersion'] != request.reviewVersion:
                     raise HTTPException(409, '待复核结果已更新，请刷新进度后继续')
                 chunk = review['chunk']
-                if review.get('assetsOnly'):
+                if not review_blocks(review):
                     expected = next((c for c in state['chunks'][:len(state['digests'])] if c['index'] == chunk['index']), None)
                 else:
                     expected = missing_batch(connection, state) if review['charactersOnly'] else (
                         state['chunks'][len(state['digests'])] if state['phase'] == 'analysis' else None)
-                if not expected or expected['index'] != chunk['index']:
+                if not expected or expected != chunk:
                     raise HTTPException(409, '本批进度已变化，请刷新后核对')
                 data = review['data']
-                data['characters'] = [item.model_dump() for item in request.characters]
-                if not review['charactersOnly']:
-                    data['assets'] = [item.model_dump() for item in request.assets]
                 text = source['content'][chunk['start']:chunk['end']]
-                review['issues'] = (evidence_issues(data['assets'], text, 'assets') if review.get('assetsOnly')
-                                    else check_understanding(data, text, review['charactersOnly']))
+                importing = request.deferUnverified
+                already_counted = not review_blocks(review)
+                if importing:
+                    if already_counted or review['charactersOnly'] or not batch_review_enabled(state):
+                        raise HTTPException(409, '此段无法重复接收，请刷新进度')
+                    if (data['characters'] != [item.model_dump() for item in request.characters]
+                            or data['assets'] != [item.model_dump() for item in request.assets]):
+                        raise HTTPException(409, '请先保存或撤销正在编辑的依据')
+                    # Import only the stored answer under the same write lock as
+                    # the revision check. A retry cannot append a second digest.
+                    issues = check_understanding(data, text, False)
+                    held, remaining = separate_evidence(data, text, issues)
+                    review.update(issues=remaining, deferred=True, assetsOnly=not held['characters'])
+                    if remaining:
+                        review['data'] = held
+                else:
+                    if review.get('assetsOnly') and request.characters:
+                        raise HTTPException(422, '资产复核不能写入人物索引')
+                    data['characters'] = [item.model_dump() for item in request.characters]
+                    if not review['charactersOnly']:
+                        data['assets'] = [item.model_dump() for item in request.assets]
+                    review['issues'] = check_understanding(data, text, review['charactersOnly'])
                 review['reviewVersion'] += 1
                 review['reviewedAt'] = stamp()
                 status = 'pending' if review['issues'] else 'accepted'
                 connection.execute('UPDATE project_longform_evidence_reviews SET payload=?,status=? WHERE id=?',
                                    (encoded(review), status, review['reviewId']))
-                if not review['issues']:
-                    if not review.get('assetsOnly'):
+                if importing or not review['issues']:
+                    if already_counted:
+                        append_findings(connection, state['runId'], chunk, data['characters'])
+                    else:
                         store_findings(connection, state['runId'], chunk, data['characters'], review['model'], stamp())
                     if not review['charactersOnly']:
                         store_observations(connection, state['runId'], chunk, data['assets'])
-                        if not review.get('assetsOnly'):
+                        if not already_counted:
                             accept_analysis(state, data)
-                    state['model'] = review['model']
+                    if not already_counted:
+                        state['model'] = review['model']
                     persist(connection, state)
-                return view(state, source, connection)
+                return view(state, source, connection, review['reviewId'] if review['issues'] and not importing else None)
         finally:
             with guard:
                 active.discard(project_id)
@@ -1000,6 +1126,8 @@ def register_longform_routes(application, database_path, connect, credentials, t
                             source["content"][assigned["start"]:assigned["end"]], plan,
                             state["settings"]["adaptationMode"], state["settings"]["targetSeconds"],
                             number, state["settings"]["episodeCount"], assigned["sourceRange"])
+                if state["settings"].get("sourceKind") == "script":
+                    messages[0]["content"] += "本集依据已有剧本，保留说话人、场次顺序、对白归属及动作提示。"
                 messages[0]["content"] += (
                     '\n连续性规则：依据confirmedContinuity继承上集状态，continuityApproval说明是否人工确认。'
                     '人物知情、伤势、服装、位置、道具去向必须衔接，不能凭空跳变。'

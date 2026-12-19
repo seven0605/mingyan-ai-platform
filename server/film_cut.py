@@ -23,7 +23,7 @@ def references(refs):
     return [(r.get("assetId"), r.get("role"), r.get("imageId")) for r in refs]
 
 
-def preview(db, root, pid, items, groups, profile, versions, make_refs):
+def preview(db, root, pid, items, groups, profile, versions, make_refs, images):
     candidates = {}
     for row in db.execute("""
             SELECT j.id,j.batch_id,j.plan_item_id,j.reference_assets,j.aspect_ratio,j.seconds,j.prompt
@@ -40,8 +40,11 @@ def preview(db, root, pid, items, groups, profile, versions, make_refs):
         seconds = max(profile.minSeconds, sum(i.durationSeconds for i in part))
         clip = dict(ids=ids, seconds=seconds, priceFen=profile.price(seconds), prompt=prompt, takeId=None)
         for row in candidates.get("+".join(ids), []):
+            stored = json.loads(row["reference_assets"])
+            if any(r.get("localSha256") and images.get(r["logicalId"]) != r["localSha256"] for r in stored):
+                continue
             if (row["prompt"] != prompt or row["seconds"] != seconds or row["aspect_ratio"] != part[0].aspectRatio
-                    or references(json.loads(row["reference_assets"])) != references(refs)):
+                    or references(stored) != references(refs)):
                 continue
             try:
                 stat = media_file(root, pid, row["id"]).stat()
@@ -53,7 +56,7 @@ def preview(db, root, pid, items, groups, profile, versions, make_refs):
             files.append((row["id"], stat.st_size, stat.st_mtime_ns))
             break
         clips.append(clip)
-    fingerprint = signature([pid, versions, profile.model_dump(), clips, files, references(make_refs(items))])
+    fingerprint = signature([pid, versions, profile.model_dump(), clips, files, references(make_refs(items)), images])
     return dict(clips=clips, fingerprint=fingerprint, model=profile.model, template=profile.template)
 
 

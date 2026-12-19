@@ -9,15 +9,27 @@
 .film-page progress{width:100%;accent-color:#8676fc;margin-top:20px}
 .creative-shell{height:100dvh;display:flex;flex-direction:column;position:relative;background:#101116}
 .editor-tabs,.editor-actions{display:flex;align-items:center;gap:8px;height:56px;flex-shrink:0;padding:0 14px}
-.editor-tabs strong{margin-right:12px}.editor-tabs small{margin-left:8px;color:var(--muted)}
+
 .editor-tabs button{border:none;border-radius:7px;background:none;color:var(--muted);padding:7px 14px;cursor:pointer}
+.editor-tabs .canvas-back{display:inline-flex;align-items:center;gap:6px;color:#f4f4fc;margin-right:4px;padding:8px 10px;background:#232531}
+.editor-tabs .canvas-back:hover{background:#343648}
 .editor-tabs button[aria-pressed=true]{background:#302c54;color:#d8d5ff}
 .creative-editor{flex:1;min-height:0;background:#101116}
 .creative-editor iframe{border:0;display:block;width:100%;height:100%}
 .creative-editor p{padding:20px}.editor-actions{position:absolute;right:0;top:0}
 .creative-editor:fullscreen{padding-top:56px}
+/* Keep only Back visible until the top strip is hovered or keyboard-focused. */
+@media (min-width:681px){
+  .creative-shell .editor-tabs,.creative-shell .editor-actions{height:44px}
+  .creative-editor:fullscreen .editor-actions{height:56px}
+  .creative-shell .editor-tabs button,.creative-shell .editor-actions .button{font-size:14px}
+  .creative-shell .editor-actions>.button,.creative-shell .editor-actions>.mcp-menu>button{height:33px}
+  .creative-shell .canvas-back{padding:6px 10px}
+}
+.creative-shell:not(:has(.editor-tabs:hover,.editor-actions:hover,.editor-tabs:focus-within,.editor-actions:focus-within,.mcp-menu section,:fullscreen)) :is(.editor-tabs button:not(.canvas-back),.editor-actions>*){opacity:0;pointer-events:none}
+
 @media(max-width:1200px){.editor-tabs small{display:none}}
-@media(max-width:680px){.editor-tabs strong{display:none}.editor-actions{position:static;height:40px;padding:0 8px}.creative-editor,.creative-editor:fullscreen{display:flex;flex-direction:column;padding:0}.creative-editor iframe{flex:1}.creative-shell{height:85dvh}}
+@media(max-width:680px){.editor-tabs strong{display:none}.editor-actions{position:static;height:40px;padding:0 8px}.creative-editor,.creative-editor:fullscreen{display:flex;flex-direction:column;padding:0}.creative-editor iframe{flex:1}.creative-editor iframe{min-height:0}}
 .film-page{padding:clamp(18px,3vw,42px)}
 .film-stages{gap:10px;margin-bottom:18px}.film-stages button{font-size:14px;white-space:nowrap;min-width:125px}
 .film-stages span{font-size:14px;font-weight:600;color:#cbc6ff}
@@ -83,3 +95,33 @@
 .episode-downloads>div{margin-top:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(154px,100%),1fr));max-height:320px;overflow:auto;gap:10px}
 .episode-downloads a{display:grid;padding:12px;gap:5px;color:#edeaff;background:#212235;border:1px solid #393954;border-radius:9px;text-decoration:none;font-size:14px}
 .episode-downloads a:hover,.episode-downloads a:focus-visible{border-color:#9688fa;background:#2e2948}
+
+@media(max-width:680px){
+  .creative-shell .editor-tabs{height:44px}
+  .creative-editor:not(:fullscreen) .editor-actions{position:absolute;top:44px;left:0;z-index:4;background:#101116}
+  .creative-shell:not(:has(.editor-tabs:hover,.editor-actions:hover,.editor-tabs:focus-within,.editor-actions:focus-within,.mcp-menu section,:fullscreen)) .editor-actions{pointer-events:none;background:transparent}
+  .creative-shell .editor-actions .button{font-size:13px}
+}
+
+/* Size the project picker against available space, including icon-only navigation. */
+.film-page .film-tools {min-width:0;max-width:100%}
+.film-page .film-tools select {width:min(360px,100%);min-width:0;max-width:100%;text-overflow:ellipsis}
+.canvas-saving{font-size:13px;color:#c4bfdc;white-space:nowrap;animation:canvas-saving-delay .35s step-end}
+@keyframes canvas-saving-delay{from{opacity:0}to{opacity:1}}
+.canvas-leave{width:min(420px,calc(100vw - 32px));padding:24px;border:1px solid #424353;border-radius:16px;background:#191a25;color:#f3f4fb;box-sizing:border-box;box-shadow:0 22px 70px #0009}
+.canvas-leave::backdrop{background:#050611ba}
+.canvas-leave h2{margin:0;font-size:19px}
+.canvas-leave p{margin:14px 0 24px;font-size:14px;line-height:1.75;color:#c1c5d7}
+.canvas-leave>div{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:10px}
+.canvas-leave .button:last-child{color:#ffb6b6;border:1px solid #773a45;background:#3a222d}
+.canvas-leave .button:focus-visible{outline:2px solid #b8acff;outline-offset:3px}
+@media(max-width:480px){.canvas-saving{position:absolute;z-index:10;top:58px;left:10px;padding:6px 10px;background:#191a25;border-radius:8px}}
+
+.film-handoff{display:flex;align-items:center;flex-wrap:wrap;gap:18px;padding:20px 22px;border:1px solid #66619b;border-radius:13px;background:linear-gradient(115deg,#242341,#191b2a);margin:16px 0;overflow-wrap:anywhere}
+.film-handoff>div{flex:1 1 390px;min-width:0}
+.film-handoff h2{margin:0 0 8px;font-size:19px}
+.film-handoff strong{display:block;color:#cdc6ff;font-size:15px;margin-bottom:8px}
+.film-handoff p{margin:4px 0;color:#e1e0eb}
+.film-handoff small{display:block;font-size:13px;margin-top:10px}
+.film-handoff .button{min-height:42px}
+.film-script-actions{margin-top:16px}

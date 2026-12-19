@@ -21,7 +21,13 @@ class Profile(BaseModel):
         return self.perClipFen + self.perSecondFen * seconds
 
 
+class ReferencePolicy(BaseModel):
+    delivery: Literal["library","temporary"] = "library"
+    format: Literal["workbench","images"] = "workbench"
+
+
 class Catalog(BaseModel):
+    referencePolicies: dict[str,ReferencePolicy] = Field(default_factory=dict)
     limitFen: int = Field(default=0, ge=0)
     models: list[Profile] = Field(default_factory=list)
 
@@ -58,11 +64,6 @@ def spent(db):
                        + COALESCE((SELECT SUM(estimate_fen) FROM canvas_model_jobs),0)""").fetchone()[0]
 
 
-def reserve(db, root, amount):
-    if amount <= 0 or spent(db) + amount > catalog(root).limitFen:
-        raise HTTPException(409, "本机视频预估累计费用将超出限额，已停止。请核对服务商账单。")
-
-
 def group_map(rows):
     return {(r["episode_number"], g["index"]): g for r in rows
             for g in json.loads(r["payload"])["groups"]}
@@ -90,12 +91,36 @@ def compile_prompt(items, groups, refs, profile):
         role = "只锁定身份、骨相及年龄" if ref["role"] == "identity" else labels[ref["assetKind"]]
         slots = "、".join(str(n) for n, item in enumerate(items, 1) if item.id in ref["itemIds"])
         steps.append(f"@图片{i} {ref['name']}，{role}，用于第{slots}组。")
+    # Adopted director prompts already contain their own style, camera and dialogue.
+    # Bind actual project images without rewriting the script or repricing the batch.
+    def append_body(n, item, cursor):
+        text = groups[item.episodeNumber, item.groupIndex]["videoPrompt"]
+        if not text.strip() or re.search(r"@(?:图片|音频|视频)\s*\d", text):
+            raise HTTPException(409, f"第{item.episodeNumber}集第{item.groupIndex}组提示词为空或含手写素材编号，请改用素材名称，由平台绑定编号。")
+        end = cursor + item.durationSeconds
+        steps.extend([f"第{n}组 · 全片 {cursor:g}–{end:g} 秒（组内时间从 0 秒起算）", text])
+        return end
+
+    if any(getattr(item, "skillDirected", False) for item in items) or all(
+            getattr(item, "manualPrompt", False) for item in items):
+        cursor = 0
+        for n, item in enumerate(items, 1):
+            cursor = append_body(n, item, cursor)
+        if cursor < profile.minSeconds:
+            steps.append(f"{cursor:g}–{profile.minSeconds}秒  维持落幅，环境声自然延续，不加事件和对白。")
+        prompt = "\n".join(steps)
+        if len(prompt) > 25000:
+            raise HTTPException(409, "本段提示词超过 25000 字，请减少同段镜头")
+        return prompt
     steps.extend(["【整体设定】", "真人电影自然写实。角色延续定妆，参考卡的图框、标注、背景和多视角重复人物不入画。"
                   "虹膜保持本色，瞳孔与眼白不自发光，只留场内光源的自然反光。同场反打保持关系轴和主光方向。"
                   "听到足够信息后才反应。持物交接先接触承重再松手，切镜延续动作、位置和视线。"
                   "无字幕、无配乐，保留环境声与拟音。每处原话按所标说话人说一次，画外声不驱动口型。", "【分镜设计】"])
     cursor = 0
     for n, item in enumerate(items, 1):
+        if getattr(item, "manualPrompt", False):
+            cursor = append_body(n, item, cursor)
+            continue
         g = groups[item.episodeNumber, item.groupIndex]
         steps.append(f"第{n}组 · {g['sceneDescription']}。{g['firstFrameLock']} {g['spatialRelations']}")
         for segment in g["segments"]:
@@ -148,7 +173,5 @@ def meter(connect, path, pid, kind):
         if state['status'] != 'running':
             return
         amount = state['options'][kind + 'Fen']
-        if not amount:
-            raise HTTPException(409, '请填写文本和图片的单次费用预留，未发出本次请求')
-        reserve(db, path.parent, amount)
+        if not amount:return
         db.execute('INSERT INTO film_allowances VALUES(?,?,?)', (pid,kind,amount))

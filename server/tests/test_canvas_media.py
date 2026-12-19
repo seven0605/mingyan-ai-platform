@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
+from server.tests.link_support import make_test_link
 from fastapi import HTTPException
 
 from server.canvas_media import CanvasMedia
@@ -50,11 +51,13 @@ def test_recorded_version_and_group_order(sample):
         media.manifest("project", True)
 
 
-def test_missing_version_cannot_be_replaced_or_escape(sample):
+@pytest.mark.parametrize("linked", [False, True])
+def test_missing_version_cannot_be_replaced_or_escape(sample, linked):
     media, root, jobs = sample
     path = root / "asset" / "old.png"
     path.rename(root.parent / "other.png")
-    path.symlink_to(root.parent / "other.png")
+    if linked:
+        make_test_link(path, root.parent / "other.png")
     info, files = media.manifest("project", 1)
     assert info["missing"] == ["old"] and not info["shots"][0]["refs"][0]["key"]
     assert len(files) == 2

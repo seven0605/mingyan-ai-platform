@@ -6,7 +6,7 @@ from pathlib import Path
 
 @lru_cache(maxsize=1)
 def templates():
-    return json.loads((Path(__file__).parent/'prompts/asset-prompt-templates.json').read_text())
+    return json.loads((Path(__file__).parent/'prompts/asset-prompt-templates.json').read_text(encoding='utf-8'))
 
 
 def compile_auto_prompt(item, standard, collective, aspect_ratio):
@@ -27,3 +27,21 @@ def compile_auto_prompt(item, standard, collective, aspect_ratio):
         '【参考与优先级】\n'+data['rules'],
         f'【输出约束】画幅{aspect_ratio}；保持本资产设计、材质与状态一致，禁止水印、乱码与无关内容。',
     ])
+
+
+def card_prompt(item, standard, collective, ratio, supplied):
+    """Never treat a settings signature as proof of card layout."""
+    if item.kind != "character":
+        return supplied
+    data=templates()
+    required=data['groupTemplate'] if collective else data['templates']['character'].replace('{{name}}',item.name)
+    if ratio != ("16:9" if collective else "9:16"):
+        raise ValueError("角色画幅与模板不一致，请重新保存资产清单")
+    if not collective and any(x in supplied for x in (
+            "无分栏", "无拼贴", "仅一张全身照", "单人全身定妆照", "不要四宫格", "禁止四宫格", "不得输出四宫格")):
+        raise ValueError("单人资产卡不能用单张全身照，请在资产页按四宫格模板重绘")
+    if required in supplied:
+        return supplied
+    if "【固定模板】" in supplied:
+        raise ValueError("角色模板已变化，请重新编译后生成")
+    return required+"\n\n【补充外观资料，不改变固定版式】\n"+supplied

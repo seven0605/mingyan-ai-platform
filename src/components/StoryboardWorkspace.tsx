@@ -1,5 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
-import { SemanticPreview } from "./SemanticPreview";
+import { projectCode } from "../lib/projectLabel";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { EpisodeNavigator } from "./BoardEpisodes";
+import { boardEpisodes, type BatchEpisode } from "../lib/boardEpisodes";
+import { EpisodeViewer, exportEpisode } from "./DirectorReview";
+import { DirectorBoards, type BoardSetup } from "./DirectorBoards";
+import { StoryboardHistory } from "./SemanticPreview";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -7,15 +12,14 @@ import {
   Clock3,
   LoaderCircle,
   Pencil,
-  RefreshCw,
   Save,
   ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
-import { generateStoryboard, getScreenplay, getStoryboards, quickBuildStoryboards, saveStoryboard } from "../lib/api";
+import { getScreenplay, getStoryboards, saveStoryboard } from "../lib/api";
 import type {
-  Project,
+  EpisodeFocus, OpenEpisode, Project,
   Screenplay,
   Storyboard,
   StoryboardAspectRatio,
@@ -23,18 +27,37 @@ import type {
   StoryboardTargetModel,
 } from "../types";
 
+export type BoardNext = {
+  setup?:BoardSetup;
+  pending:boolean;
+  uncertain:boolean;
+  missing:number;
+  busy:boolean;
+  saved?:EpisodeFocus;
+};
 interface StoryboardWorkspaceProps {
+  directorNote?:string;
+  onBoardNext?:(next:BoardNext)=>void;
+  openEpisode: OpenEpisode;
+  initialEpisode?: number;
   project: Project | null;
   defaultTargetModel: string;
   onBack: () => void;
   onOpenScreenplay: () => void;
   onOpenAssets: () => void;
+  onOpenFilm?: () => void;
+  onOpenSkills: () => void;
 }
 
 type StoryboardSegmentTextField = Exclude<
   keyof StoryboardGroup["segments"][number],
   "startSeconds" | "endSeconds"
 >;
+
+function boardLabel(board:Storyboard) {
+  return (board.directorSkill ? "AI 已采用 · "+board.directorSkill.name :
+    board.model.startsWith("local-screenplay-compiler") ? "本地草稿" : "已有分镜") + (board.manuallyEdited?" · 手动修改":"");
+}
 
 function timeLabel(seconds: number) {
   const minutes = Math.floor(seconds / 60);
@@ -43,11 +66,14 @@ function timeLabel(seconds: number) {
 }
 
 export function StoryboardWorkspace({
+  openEpisode, initialEpisode, onBoardNext, directorNote,
   project,
   defaultTargetModel,
   onBack,
   onOpenScreenplay,
   onOpenAssets,
+  onOpenFilm,
+  onOpenSkills,
 }: StoryboardWorkspaceProps) {
   const [screenplay, setScreenplay] = useState<Screenplay | null>(null);
   const [storyboards, setStoryboards] = useState<Storyboard[]>([]);
@@ -56,7 +82,22 @@ export function StoryboardWorkspace({
   const [aspectRatio, setAspectRatio] = useState<StoryboardAspectRatio>("16:9");
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
-  const [quickBuilding, setQuickBuilding] = useState(false);
+  const [historyBusy, setHistoryBusy] = useState(false);
+  const [uncertain,setUncertain]=useState(false);
+  const [setup,setSetup]=useState<BoardSetup>();
+  const [batch,setBatch]=useState<BatchEpisode[]>([]);
+  const reserved=batch.map(e=>e.number);
+  const episodes=useMemo(()=>screenplay?boardEpisodes(screenplay,storyboards,batch):[],[screenplay,storyboards,batch]);
+  const reopen=useRef<((board:Storyboard,index:number)=>void)|null>(null);
+  const candidate=useRef<((n:number)=>void) | null>(null);
+  const browser=useRef<HTMLElement>(null);
+  const director=useRef<HTMLElement>(null);
+  const [review, setReview] = useState(false);
+  const [editNotice, setEditNotice] = useState("");
+  const viewer = useRef<HTMLElement>(null);
+  const editor = useRef<HTMLElement>(null);
+  const [viewLocal, setViewLocal] = useState(false);
+  const [copied, setCopied] = useState("");
   const [editingGroup, setEditingGroup] = useState<StoryboardGroup | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +116,13 @@ export function StoryboardWorkspace({
         setScreenplay(screenplayResult);
         setStoryboards(storyboardResult);
         if (screenplayResult?.episodes.length) {
-          setSelectedEpisode(screenplayResult.episodes[0].episodeNumber);
+          const first=screenplayResult.episodes.find(ep=>ep.episodeNumber===initialEpisode)?.episodeNumber
+            ?? screenplayResult.episodes[0].episodeNumber;
+          setSelectedEpisode(first);
+          // Browsing another episode must not change an operator's model or aspect ratio.
+          const saved=storyboardResult.find(board=>board.episodeNumber===first);
+          setTargetModel(saved?.targetModel || defaultTargetModel);
+          setAspectRatio(saved?.aspectRatio ?? "16:9");
         }
       })
       .catch((loadError: unknown) => {
@@ -88,7 +135,7 @@ export function StoryboardWorkspace({
     return () => {
       active = false;
     };
-  }, [project]);
+  }, [project?.id]);
 
   const selectedStoryboard = useMemo(
     () => storyboards.find((item) => item.episodeNumber === selectedEpisode) ?? null,
@@ -100,55 +147,58 @@ export function StoryboardWorkspace({
   const storyboardIsCurrent = Boolean(
     selectedStoryboard && screenplay && selectedStoryboard.screenplayUpdatedAt === screenplay.updatedAt,
   );
-  const canGenerate = screenplay?.status === "approved" && !loading && !generating && !quickBuilding && Boolean(targetModel.trim());
-  const missingStoryboards = screenplay?.episodes.filter((episode) => !storyboards.some((item) =>
-    item.episodeNumber === episode.episodeNumber && item.screenplayUpdatedAt === screenplay.updatedAt)).length ?? 0;
+  // As in the film workflow, untouched legacy drafts do not count as finished
+  // episodes. Preserve the existing hand-edited workflow and its saved versions.
+  const missingStoryboards=episodes.filter(e=>e.status!=="已保存"&&!(e.status==="旧草稿"&&e.edited)).length;
 
-  async function handleQuickBuild() {
-    if (!project || !screenplay || quickBuilding || generating) return;
-    setQuickBuilding(true); setError(null);
-    try {
-      const saved = await quickBuildStoryboards(project.id, screenplay.updatedAt, targetModel.trim(), aspectRatio);
-      setStoryboards(saved); setEditingGroup(null);
-    } catch (error: unknown) {
-      setError(error instanceof Error ? error.message : '快捷拆镜失败，原有分镜保留');
-    } finally { setQuickBuilding(false); }
+  const localDraft = selectedStoryboard?.model.startsWith("local-screenplay-compiler");
+  const reviewing = review && !localDraft && storyboardIsCurrent;
+  const progress=batch.find(e=>e.number===selectedEpisode);
+  const awaitingCandidate=!!progress;
+  useEffect(()=>{
+    if(!onBoardNext)return;
+    const board=storyboardIsCurrent&&!localDraft?selectedStoryboard:null;
+    onBoardNext({
+      pending:reserved.length>0||uncertain,uncertain,
+      missing:missingStoryboards,setup,
+      busy:loading || generating || historyBusy || !!editingGroup,
+      saved:board&&!uncertain?{projectId:board.projectId,episodeNumber:board.episodeNumber,contentVersion:board.contentVersion}:undefined,
+    });
+  },[onBoardNext,setup,uncertain,storyboardIsCurrent,localDraft,selectedStoryboard,reserved.length,missingStoryboards,
+     loading,generating,historyBusy,!!editingGroup]);
+  const editDisabled = !!editingGroup || uncertain || generating || historyBusy || awaitingCandidate || !storyboardIsCurrent;
+  useEffect(()=>{setViewLocal(false); setEditNotice("")},[selectedEpisode,localDraft]);
+  useEffect(()=>{setCopied("")},[selectedEpisode,selectedStoryboard?.updatedAt]);
+  useEffect(()=>{
+    if(editingGroup && reviewing) editor.current?.scrollIntoView({block:"start"});
+  },[editingGroup?.index,reviewing]);
+  useEffect(()=>{
+    if(error)editor.current?.querySelector('[role=alert]')?.scrollIntoView({block:"center"});
+  },[error]);
+  function finishEditing(){
+    setEditingGroup(null);
+    setError(null);
+    if(reviewing)requestAnimationFrame(()=>{
+      viewer.current?.scrollIntoView({block:"nearest"});
+      viewer.current?.querySelector<HTMLButtonElement>(".bdv-takes")?.focus({preventScroll:true});
+    });
+  }
+  function cancelEditing(){
+    const original=selectedStoryboard?.groups.find(g=>g.index===editingGroup?.index);
+    if(JSON.stringify(original)!==JSON.stringify(editingGroup)&&!confirm("放弃本组尚未保存的修改？"))return;
+    finishEditing();
+  }
+  async function copyPrompt(text:string, label:string) {
+    try { await navigator.clipboard.writeText(text);setCopied(label) }
+    catch {setError("剪贴板不可用，请选中提示词手动复制。")}
   }
 
   useEffect(() => {
     setTargetModel((current) => current || defaultTargetModel);
   }, [defaultTargetModel]);
 
-  useEffect(() => {
-    if (!selectedStoryboard) return;
-    setTargetModel(selectedStoryboard.targetModel);
-    setAspectRatio(selectedStoryboard.aspectRatio);
-  }, [selectedStoryboard]);
-
-  async function handleGenerate() {
-    if (!project || !canGenerate) return;
-    setGenerating(true);
-    setError(null);
-    try {
-      const generated = await generateStoryboard(project.id, selectedEpisode, {
-        targetModel: targetModel.trim(),
-        aspectRatio,
-      });
-      setStoryboards((current) => [
-        ...current.filter((item) => item.episodeNumber !== generated.episodeNumber),
-        generated,
-      ].sort((a, b) => a.episodeNumber - b.episodeNumber));
-      setEditingGroup(null);
-    } catch (generationError) {
-      setError(
-        generationError instanceof Error ? generationError.message : "分镜生成失败",
-      );
-    } finally {
-      setGenerating(false);
-    }
-  }
-
   function startEditing(group: StoryboardGroup) {
+    setEditNotice("");
     setEditingGroup(structuredClone(group));
     setError(null);
   }
@@ -177,7 +227,7 @@ export function StoryboardWorkspace({
   }
 
   async function handleSaveGroup() {
-    if (!project || !selectedStoryboard || !editingGroup) return;
+    if (!project || !selectedStoryboard || !editingGroup || savingEdit) return;
     setSavingEdit(true);
     setError(null);
     try {
@@ -191,7 +241,9 @@ export function StoryboardWorkspace({
       setStoryboards((current) => current.map((storyboard) => (
         storyboard.episodeNumber === saved.episodeNumber ? saved : storyboard
       )));
-      setEditingGroup(null);
+      setEditNotice(saved.contentVersion===selectedStoryboard.contentVersion?"本组内容未变，已保留原版。":
+        "第 "+editingGroup.index+" 组已保存。可在分镜历史中恢复编辑前的整集。");
+      finishEditing();
     } catch (saveError) {
       setError(saveError instanceof Error ? saveError.message : "分镜保存失败");
     } finally {
@@ -204,21 +256,23 @@ export function StoryboardWorkspace({
       <main className="source-empty">
         <Clapperboard size={30} />
         <h1>还没有可制作分镜的项目</h1>
-        <p>先返回创作空间选择项目。</p>
-        <button className="button secondary" type="button" onClick={onBack}>返回创作空间</button>
+        <p>请先在「我的项目」中选择项目。</p>
+        <button className="button secondary" type="button" onClick={onBack}>返回首页</button>
       </main>
     );
   }
 
   return (
-    <main className="storyboard-page">
+    <main className="storyboard-page" data-edit-label={editingGroup && selectedEpisode ? "第 "+selectedEpisode+" 集第 "+editingGroup.index+" 组":undefined} data-director-edit={!!editingGroup} data-director-busy={savingEdit || generating || historyBusy} data-director-view={storyboards
+      .filter(board=>board.screenplayUpdatedAt===screenplay?.updatedAt && screenplay.episodes.some(e=>e.episodeNumber===board.episodeNumber))
+      .sort((a,b)=>a.episodeNumber-b.episodeNumber).map(board=>board.episodeNumber+":"+board.updatedAt).join(",")} data-director-pending={!!editingGroup || loading || savingEdit || historyBusy || generating}>
       <header className="storyboard-page-heading">
         <div>
           <button className="source-back" type="button" onClick={onBack}>
-            <ArrowLeft size={16} /> 返回创作空间
+            <ArrowLeft size={16} /> 返回首页
           </button>
           <h1>分镜工作台</h1>
-          <p>{project.name} · 已确认剧本转时间码、表演、运镜与视频提示词</p>
+          <p>{project.name} · {projectCode(project)}{screenplay && " · 共 "+screenplay.episodes.length+" 集"}</p>
         </div>
         <div className="storyboard-heading-status">
           <ShieldCheck size={17} />
@@ -226,7 +280,7 @@ export function StoryboardWorkspace({
         </div>
       </header>
 
-      {error ? <div className="source-alert">{error}</div> : null}
+      {error && !editingGroup ? <div className="source-alert">{error}</div> : null}
 
       {loading ? (
         <section className="storyboard-loading"><LoaderCircle className="spinning" size={24} /> 正在读取分镜工程…</section>
@@ -241,84 +295,93 @@ export function StoryboardWorkspace({
         </section>
       ) : (
         <>
-          <section className="storyboard-quick-actions" aria-label="整批分镜制作">
-            <div><strong>一键快速拆分整批分镜</strong>
-              <p>从已采用剧本直接拆分时间轴、动作和台词，生成基础视频提示词，不调用模型。已有当前版本分镜会保留。</p>
-              <p role="status">已就绪 {screenplay.episodes.length - missingStoryboards}/{screenplay.episodes.length} 集 · {missingStoryboards ? `待制作 ${missingStoryboards} 集` : '整批分镜已就绪，可继续制作资产'}</p>
-            </div>
-            <div className="screenplay-heading-actions">
-              <button className="button primary" disabled={quickBuilding || generating || missingStoryboards === 0} onClick={() => { void handleQuickBuild(); }}>
-                {quickBuilding ? '正在拆分并保存整批分镜…' : '一键制作全部缺失分镜（不消耗额度）'}</button>
-              <button className="button secondary" disabled={quickBuilding || generating || missingStoryboards > 0} onClick={onOpenAssets}>继续：一键制作资产</button>
-            </div>
+          <DirectorBoards onSetup={setSetup} directorNote={directorNote} reopen={reopen} onUncertain={setUncertain} episodes={episodes} batchChanged={setBatch} selectEpisode={setSelectedEpisode}
+            director={director} candidate={candidate} showEpisodes={()=>{
+              browser.current?.querySelector("input")?.focus({preventScroll:true});
+              browser.current?.scrollIntoView({block:"start"});
+            }} openSkills={onOpenSkills} key={project.id} projectId={project.id} script={screenplay} boards={storyboards}
+            model={targetModel} ratio={aspectRatio} episode={selectedEpisode} disabled={!!editingGroup||historyBusy}
+            setModel={setTargetModel} setRatio={setAspectRatio}
+            busy={setGenerating} changed={next=>{
+              setStoryboards(next);
+              setEditNotice("");
+              const adopted=next.find(b=>b.updatedAt!==storyboards.find(old=>old.episodeNumber===b.episodeNumber)?.updatedAt);
+              if(adopted)setSelectedEpisode(adopted.episodeNumber);
+            }}/>
+          <div className="bd-results">
+            <strong>分集查看</strong>
+            {onOpenFilm && <button type="button" className="button secondary compact"
+              disabled={!!editingGroup||generating||historyBusy}
+              onClick={onOpenFilm}>返回一键成片</button>}
+            <StoryboardHistory selectedEpisode={selectedEpisode} boards={storyboards} reserved={reserved} projectId={project.id} screenplayUpdatedAt={screenplay.updatedAt}
+              storyboardUpdatedAt={storyboards.map(b=>b.updatedAt).sort().at(-1)??""}
+              disabled={uncertain||generating||!!editingGroup} busy={setHistoryBusy} changed={(next,n)=>{setStoryboards(next);setEditNotice("");if(n)setSelectedEpisode(n)}}/>
+          </div>
+          <section className="storyboard-controls" ref={browser}>
+            <EpisodeNavigator key={project.id} episodes={episodes} selected={selectedEpisode}
+              disabled={!!editingGroup||generating||historyBusy} select={setSelectedEpisode}
+              showCandidate={n=>candidate.current?.(n)}
+              showDirector={()=>{
+                director.current?.querySelector("button")?.focus({preventScroll:true});
+                director.current?.scrollIntoView({block:"start"});
+              }}/>
           </section>
-          <SemanticPreview projectId={project.id} episodeNumber={selectedEpisode} onChanged={() => { void getStoryboards(project.id).then(setStoryboards).catch((reason: unknown) => setError(reason instanceof Error ? reason.message : "分镜读取失败")); }} />
-          <section className="storyboard-controls">
-            <div className="storyboard-episode-tabs" aria-label="选择剧集">
-              {screenplay.episodes.map((episode) => {
-                const ready = storyboards.some(
-                  (item) => item.episodeNumber === episode.episodeNumber && item.screenplayUpdatedAt === screenplay.updatedAt,
-                );
-                return (
-                  <button
-                    className={episode.episodeNumber === selectedEpisode ? "active" : ""}
-                    key={episode.episodeNumber}
-                    type="button"
-                    onClick={() => {
-                      setSelectedEpisode(episode.episodeNumber);
-                      setEditingGroup(null);
-                    }}
-                  >
-                    <span>第 {episode.episodeNumber} 集</span>
-                    <strong>{episode.title}</strong>
-                    <small>{episode.estimatedSeconds} 秒 {ready ? "· 已生成" : "· 待生成"}</small>
-                  </button>
-                );
-              })}
+          {uncertain&&<p role="alert" className="bd-saved-note">进度待核实。下方仅供查看，请先在上方重新读取进度。</p>}
+          {selectedStoryboard && localDraft && !viewLocal ? (
+            <div className="bd-legacy">
+              <span>第 {selectedEpisode} 集保留了旧版草稿，尚未采用 Skill 提示词。</span>
+              <button className="button secondary compact" disabled={generating||historyBusy} onClick={()=>setViewLocal(true)}>查看旧草稿</button>
             </div>
-            <div className="storyboard-generate-panel">
-              <label>
-                <span>目标视频模型</span>
-                <input disabled={generating || quickBuilding}
-                  value={targetModel}
-                  onChange={(event) => setTargetModel(event.target.value)}
-                  placeholder="填写自己的视频模型 ID"
-                  maxLength={160}
-                />
-              </label>
-              <label>
-                <span>画幅</span>
-                <select disabled={generating || quickBuilding} value={aspectRatio} onChange={(event) => setAspectRatio(event.target.value as StoryboardAspectRatio)}>
-                  <option value="16:9">16:9 横屏</option>
-                  <option value="9:16">9:16 竖屏</option>
-                </select>
-              </label>
-              <button className="button primary" type="button" disabled={!canGenerate} onClick={handleGenerate}>
-                {generating ? <LoaderCircle className="spinning" size={16} /> : selectedStoryboard ? <RefreshCw size={16} /> : <Sparkles size={16} />}
-                {generating ? "正在AI精修分镜…" : "可选：AI精修当前集（消耗文本额度）"}
-              </button>
-            </div>
-          </section>
-
-          {selectedStoryboard ? (
+          ) : selectedStoryboard ? (
             <>
+              <div className="bd-row bd-tools">
+                <strong>第 {selectedEpisode} 集 · {selectedStoryboard.groups.length} 组提示词</strong>
+                {!localDraft && storyboardIsCurrent && <>
+                  <button className="button secondary compact" aria-pressed={reviewing} disabled={!!editingGroup}
+                    onClick={()=>setReview(!reviewing)}>{reviewing?"展开全部镜头":"逐组审片"}</button>
+                  <button className="button secondary compact" disabled={!!editingGroup}
+                    onClick={()=>exportEpisode(selectedStoryboard,boardLabel(selectedStoryboard))}>导出本集 TXT</button>
+                </>}
+                <button className="button secondary compact" disabled={!!editingGroup} onClick={()=>void copyPrompt(selectedStoryboard.groups.map(g=>"第 "+g.index+" 组 · "+g.durationSeconds+" 秒\n"+g.videoPrompt).join("\n\n"),"all")}>{copied==="all"?"已复制整集":"复制整集提示词"}</button>
+                {!uncertain&&!setup&&!missingStoryboards&&!localDraft&&!reserved.length&&<button className="button secondary compact" disabled={!!editingGroup||generating||historyBusy} onClick={onOpenAssets}>继续制作资产</button>}
+              </div>
+              {!uncertain && !localDraft && storyboardIsCurrent && <section className="ep-path" aria-label="本集制作">
+                <div><strong>第 {selectedEpisode} 集 · 单集制作</strong>
+                  <p>{awaitingCandidate?"本集还有候选版。下方使用上次保存的分镜。":"使用已保存的分镜。可单独核对资产和试片，其他集可稍后续做。"}</p></div>
+                <button className="button secondary compact" disabled={!!editingGroup||generating||historyBusy}
+                  onClick={()=>openEpisode("assets",selectedStoryboard)}>核对本集资产</button>
+                <button className="button primary compact" disabled={!!editingGroup||generating||historyBusy}
+                  onClick={()=>openEpisode("video",selectedStoryboard)}>本集视频预检</button>
+              </section>}
               <section className="storyboard-summary">
                 <div><Clock3 size={17} /><span>总时长</span><strong>{selectedStoryboard.totalSeconds} 秒</strong></div>
                 <div><Clapperboard size={17} /><span>镜头组</span><strong>{selectedStoryboard.groups.length} 组</strong></div>
-                <div><CheckCircle2 size={17} /><span>分镜状态</span><strong>{!storyboardIsCurrent ? "剧本已更新" : selectedStoryboard.model === 'local-screenplay-compiler-v1' ? "本地快捷草稿" : "结构校验通过"}</strong></div>
+                <div><CheckCircle2 size={17} /><span>分镜状态</span><strong>{!storyboardIsCurrent ? "剧本已更新" : boardLabel(selectedStoryboard)}</strong></div>
                 <p>{selectedStoryboard.styleBible}</p>
               </section>
 
-              <section className="storyboard-group-list">
-                {selectedStoryboard.groups.map((group) => (
+              {editNotice&&<p className="bd-saved-note" role="status">{editNotice}</p>}
+              {awaitingCandidate&&<p className="bd-saved-note">本集有未处理的候选版。为保留续做进度，暂时只能查看和复制已保存分镜。</p>}
+              {reviewing&&<section ref={viewer} aria-label="已保存分镜审片" className="bdv-panel bdv-saved" hidden={!!editingGroup}>
+                <div className="bdv-tools"><h3>第 {selectedEpisode} 集 · 逐组审片</h3>
+                  <span>{boardLabel(selectedStoryboard)} · {selectedStoryboard.groups.length} 组</span></div>
+                <EpisodeViewer key={selectedEpisode} board={selectedStoryboard} episode={selectedScreenplayEpisode} edit={startEditing}
+                  reopen={!reserved.length&&selectedStoryboard.directorSkill&&selectedStoryboard.segmentationVersion==="semantic-v2"
+                    &&selectedStoryboard.fps===24?index=>reopen.current?.(selectedStoryboard,index):undefined}
+                  skill={boardLabel(selectedStoryboard)} disabled={editDisabled}/>
+              </section>}
+              {(!reviewing||editingGroup)&&<section className="storyboard-group-list">
+                {selectedStoryboard.groups.filter(g=>!reviewing||editingGroup?.index===g.index).map((group) => (
                   <article
+                    ref={editingGroup?.index===group.index?editor:undefined}
+                    inert={savingEdit}
                     className={editingGroup?.index === group.index ? "storyboard-group editing" : "storyboard-group"}
                     key={group.index}
                   >
                     <header>
                       <div className="storyboard-group-number">{String(group.index).padStart(2, "0")}</div>
                       <div>
-                        <span>{timeLabel(group.startSeconds)}—{timeLabel(group.endSeconds)} · {group.durationSeconds} 秒 · 第 {group.sceneIndex} 场</span>
+                        <span>{timeLabel(group.startSeconds)}—{timeLabel(group.endSeconds)} · {group.durationSeconds} 秒 · 第 {group.sceneIndex} 场{group.takeSkill&&" · 本组导演 "+group.takeSkill.name}</span>
                         {editingGroup?.index === group.index ? (
                           <label className="storyboard-edit-field storyboard-edit-purpose">
                             <span>镜头组目标</span>
@@ -347,7 +410,7 @@ export function StoryboardWorkspace({
                               className="storyboard-icon-action"
                               type="button"
                               disabled={savingEdit}
-                              onClick={() => setEditingGroup(null)}
+                              onClick={cancelEditing}
                               aria-label={`取消编辑第 ${group.index} 组`}
                             >
                               <X size={15} />
@@ -357,6 +420,7 @@ export function StoryboardWorkspace({
                           <button
                             className="storyboard-icon-action"
                             type="button"
+                            disabled={editDisabled}
                             onClick={() => startEditing(group)}
                             aria-label={`编辑第 ${group.index} 组`}
                           >
@@ -366,6 +430,10 @@ export function StoryboardWorkspace({
                       </div>
                     </header>
 
+                    {editingGroup?.index===group.index&&<div className="bd-edit-banner">
+                      <span>第 {selectedEpisode} 集 · 第 {group.index} 组　保存时自动备份本集，其他集不变。</span>
+                      {error&&<p role="alert">{error}</p>}
+                    </div>}
                     <div className="storyboard-lock-grid">
                       <section>
                         <b>空间锁定</b>
@@ -466,9 +534,9 @@ export function StoryboardWorkspace({
                             />
                           </label>
                           <label className="storyboard-edit-field">
-                            <span>可复制视频提示词</span>
+                            <span>可复制视频提示词 · 使用分段视频 API 时按此正文制作，镜头语言等修改请同步写入</span>
                             <textarea
-                              className="storyboard-prompt-input"
+                              aria-label="本组视频提示词" className="storyboard-prompt-input"
                               value={editingGroup.videoPrompt}
                               onChange={(event) => updateEditingGroup("videoPrompt", event.target.value)}
                             />
@@ -484,20 +552,28 @@ export function StoryboardWorkspace({
                       ) : (
                         <>
                           <div><b>镜头语言</b><p>{group.cameraLanguage}</p></div>
-                          <div><b>可复制视频提示词</b><p>{group.videoPrompt}</p></div>
+                          <div><button className="button secondary compact" onClick={()=>void copyPrompt(group.videoPrompt,String(group.index))}>{copied===String(group.index)?"已复制":"复制本组提示词"}</button><p style={{whiteSpace:"pre-wrap"}}>{group.videoPrompt}</p></div>
                           <div className="storyboard-negative"><b>负面约束</b><p>{group.negativePrompt}</p></div>
                         </>
                       )}
                     </footer>
+                    {editingGroup?.index===group.index&&<div className="bd-save-bar">
+                      <span>{savingEdit?"保存中…":"第 "+group.index+" 组 · 仅保存本组修改"}</span>
+                      <button className="button secondary compact" disabled={savingEdit} onClick={cancelEditing}>取消修改</button>
+                      <button className="button primary compact" disabled={savingEdit} onClick={handleSaveGroup}>保存本组</button>
+                    </div>}
                   </article>
                 ))}
-              </section>
+              </section>}
             </>
           ) : (
             <section className="storyboard-empty-state">
               <Sparkles size={28} />
-              <h2>第 {selectedEpisode} 集还没有分镜</h2>
-              <p>{selectedScreenplayEpisode?.estimatedSeconds} 秒剧本将自动拆成不超过 15 秒的连续镜头组。</p>
+              <h2>{progress?"第 "+selectedEpisode+" 集尚未采用候选版":"第 "+selectedEpisode+" 集还没有分镜"}</h2>
+              <p>{progress?(progress.saved===progress.total?"本集候选已齐，可先预览再单集采用。":
+                "本集候选已保存 "+progress.saved+"/"+progress.total+" 组。请在上方按批次进度继续。"):
+                reserved.length?"本集不在当前批次中，处理完候选版后可另选本集。":
+                selectedScreenplayEpisode?.estimatedSeconds+" 秒剧本 · 在上方选用 Skill 即可生成提示词。"}</p>
             </section>
           )}
         </>

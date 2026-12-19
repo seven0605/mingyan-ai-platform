@@ -1,3 +1,4 @@
+import { projectCode } from "../lib/projectLabel";
 import {
   Box,
   ChevronRight,
@@ -49,7 +50,6 @@ interface WorkspaceProps {
   onSelectProject: (id: string) => void;
   onUpdateStage: (stage: ProjectStage) => void;
   onContinueProject: () => void;
-  onOpenApiSettings: () => void;
   onOpenTasks: () => void;
   textModelConfigured: boolean;
   imageModelConfigured: boolean;
@@ -65,7 +65,6 @@ export function Workspace({
   onSelectProject,
   onUpdateStage,
   onContinueProject,
-  onOpenApiSettings,
   onOpenTasks,
   textModelConfigured,
   imageModelConfigured,
@@ -103,7 +102,7 @@ export function Workspace({
     <main className="workspace">
       <div className="workspace-heading">
         <div>
-          <h1>创作空间</h1>
+          <h1>项目概览</h1>
           <p>从文本到成片的 AI 视频创作工作台</p>
         </div>
         <button className="button primary create-button" type="button" onClick={onCreateProject}>
@@ -129,7 +128,7 @@ export function Workspace({
             <img src="/assets/brand-mark.png" alt="" />
           </div>
           <div className="current-project-copy">
-            <span>当前项目</span>
+            <span>当前项目 · {projectCode(currentProject)}</span>
             <h2>{currentProject.name}</h2>
             <p>{currentProject.description} · 更新于 {formatUpdatedAt(currentProject.updatedAt)}</p>
           </div>
@@ -187,13 +186,13 @@ export function Workspace({
               className={project.id === currentProject?.id ? "project-card selected" : "project-card"}
               type="button"
               key={project.id}
-              onClick={() => {onSelectProject(project.id);onContinueProject()}}
+              onClick={() => onSelectProject(project.id)}
             >
               <div className="project-thumbnail">
                 <div className="thumbnail-film" />
               </div>
               <strong>{project.name}</strong>
-              <span>更新于 {formatUpdatedAt(project.updatedAt)}</span>
+              <span>{projectCode(project)} · {formatUpdatedAt(project.updatedAt)}</span>
             </button>
           ))}
           <button className="project-card add-card" type="button" onClick={onCreateProject}>
@@ -233,9 +232,6 @@ export function Workspace({
         <section className="overview-panel">
           <div className="section-heading-row">
             <h2>模型连接状态</h2>
-            <button className="text-button" type="button" onClick={onOpenApiSettings}>
-              前往配置 <ChevronRight size={15} />
-            </button>
           </div>
           <div className="connection-list">
             {[

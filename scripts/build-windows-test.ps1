@@ -51,8 +51,10 @@ if ($Installer) {
   if (-not $MakeNsis) { throw "Install NSIS first, or omit -Installer to build a portable application." }
 }
 
+$SavedEncoding = [Environment]::GetEnvironmentVariable("PYTHONUTF8", "Process")
 Push-Location $ProjectDir
 try {
+  $env:PYTHONUTF8 = "1"
   $VenvPython = Join-Path $ProjectDir ".venv\Scripts\python.exe"
   if (-not (Test-Path -LiteralPath $VenvPython)) {
     $PythonLauncher = Get-Command py -ErrorAction SilentlyContinue
@@ -96,12 +98,16 @@ try {
   $Version = (Get-Content -LiteralPath "package.json" -Raw | ConvertFrom-Json).version
   $BuildInfo = [ordered]@{ version = $Version; buildId = $BuildId; platform = "windows-x64"; testBuild = $true; builtAt = (Get-Date).ToString("o") }
   $BuildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $AppDir "WindowsBuild.json") -Encoding UTF8
-  & (Join-Path $PSScriptRoot "test-windows-offline.ps1") -ExePath $AppExe -ExpectedVersion $Version
 
-  $ReleaseDir = Join-Path $BuildRoot "release"
+  $ReleaseDir = Join-Path $BuildRoot "pending"
   [void](New-Item -ItemType Directory -Path $ReleaseDir)
   $PortableZip = Join-Path $ReleaseDir "MingyanAI-$Version-test-$BuildId-Windows-x64.zip"
-  Compress-Archive -LiteralPath $AppDir -DestinationPath $PortableZip -CompressionLevel Optimal
+  $UninstallList = Join-Path $BuildRoot "uninstall-files.nsh"
+  Invoke-Checked -Executable $VenvPython -CommandArgs @("-m", "scripts.windows_payload", $AppDir, $BuildId, $PortableZip, $UninstallList)
+  $Extracted = Join-Path $BuildRoot "便携版 验收"
+  Expand-Archive -LiteralPath $PortableZip -DestinationPath $Extracted
+  $ExtractedExe = Join-Path $Extracted "MingyanAI\MingyanAI.exe"
+  & (Join-Path $PSScriptRoot "test-windows-offline.ps1") -ExePath $ExtractedExe -ExpectedVersion $Version
 
   if ($Installer) {
     $VersionMatch = [regex]::Match($Version, '^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$')
@@ -109,14 +115,17 @@ try {
     $Fourth = if ($VersionMatch.Groups[4].Success) { $VersionMatch.Groups[4].Value } else { "0" }
     $NumericVersion = "$($VersionMatch.Groups[1].Value).$($VersionMatch.Groups[2].Value).$($VersionMatch.Groups[3].Value).$Fourth"
     $Setup = Join-Path $ReleaseDir "MingyanAI-$Version-test-$BuildId-Setup.exe"
-    Invoke-Checked -Executable $MakeNsis -CommandArgs @("/DAPP_VERSION=$Version", "/DAPP_VERSION_NUM=$NumericVersion", "/DBUILD_DIR=$AppDir", "/DOUTPUT_FILE=$Setup", "packaging/windows/installer.nsi")
+    Invoke-Checked -Executable $MakeNsis -CommandArgs @("/DAPP_VERSION=$Version", "/DAPP_VERSION_NUM=$NumericVersion", "/DBUILD_DIR=$AppDir", "/DUNINSTALL_LIST=$UninstallList", "/DOUTPUT_FILE=$Setup", "packaging/windows/installer.nsi")
   }
-  foreach ($Artifact in Get-ChildItem -LiteralPath $ReleaseDir -File) {
+  foreach ($Artifact in @(Get-ChildItem -LiteralPath $ReleaseDir -File)) {
     $Hash = (Get-FileHash -LiteralPath $Artifact.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$Hash  $($Artifact.Name)" | Set-Content -LiteralPath ($Artifact.FullName + ".sha256") -Encoding ASCII
   }
+  Rename-Item -LiteralPath $ReleaseDir -NewName "release"
+  $ReleaseDir = Join-Path $BuildRoot "release"
   Write-Host "Windows test build ready: $ReleaseDir" -ForegroundColor Green
   Write-Host "This script does not commit, push, publish, or call paid models."
 } finally {
+  [Environment]::SetEnvironmentVariable("PYTHONUTF8", $SavedEncoding, "Process")
   Pop-Location
 }

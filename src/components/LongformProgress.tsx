@@ -46,10 +46,10 @@ export function LongformProgress({ run, active, busy, pauseRequested, error }: {
   const percent = bible && !run.bibleProgress ? null : total === 0 ? 100 : Math.min(100, Math.floor(completed / total * 100));
   const title = analysis ? "准备 1/3 · 原文理解" : bible ? "准备 2/3 · 汇总故事设定"
     : outline ? "准备 3/3 · 分集规划" : "剧本正文生成";
-  const awaitingReview = Boolean(run.pendingReview && !run.pendingReview.assetsOnly);
+  const awaitingReview = Boolean(run.pendingReview && !run.pendingReview.assetsOnly && !run.pendingReview.deferred);
   const paused = pauseRequested && !busy && ["analysis", "bible", "outline", "episodes"].includes(run.phase);
   const state = active ? pauseRequested ? "本步完成后暂停" : "正在处理"
-    : busy ? "正在保存或读取" : error ? "已停止，请查看报错" : awaitingReview ? "等待核对原文依据"
+    : busy ? "正在保存或读取" : awaitingReview ? "等待核对原文依据" : error ? "已停止，请查看报错"
     : run.phase === "batch_review" ? "等待你整批确认" : run.phase === "outline_review" ? "等待你采用分集规划"
     : run.phase === "complete" ? "逐集剧本已完成" : paused ? "已暂停，进度已保存" : "等待继续";
   const seconds = active ? Math.max(0, Math.floor((now - active.startedAt) / 1000)) : 0;
@@ -64,7 +64,7 @@ export function LongformProgress({ run, active, busy, pauseRequested, error }: {
     {active ? <><p className="live-progress-current">{active.label}</p>
       <div className="live-progress-wait"><span className="progress-wait-dot" aria-hidden="true" /><span>等待本步服务回复</span><span aria-live="off">本步已等待 {elapsed}</span></div>
       <small>{pauseRequested ? "已收到暂停请求；当前请求完成并保存后停止，不会继续提交下一步。" : "每完成并保存一段、一次合并或一组分集后更新进度；本步回复中没有可用的细分进度。"}</small></>
-      : <p>{awaitingReview ? "先处理下方待核对项，再继续。已完成内容保留。" : run.phase === "batch_review" ? "本批全部剧本已保存，可直接统一确认进入分镜；无需逐集确认或再次调用AI复核。" : run.phase === "outline_review" ? "分集规划已保存，请在下方修改或确认；不会自动生成剧本正文。"
+      : <p>{run.pendingReview?.importPreview ? "已收到本段回复，可以在本机保存，后续章节不会自动提交。" : awaitingReview ? "先处理下方待核对项，再继续。已完成内容保留。" : run.phase === "batch_review" ? "本批全部剧本已保存，可直接统一确认进入分镜；无需逐集确认或再次调用AI复核。" : run.phase === "outline_review" ? "分集规划已保存，请在下方修改或确认；不会自动生成剧本正文。"
  : run.phase === "complete" ? "逐集生成已完成，继续汇总或最终确认完整剧本。"
         : paused ? "点击当前阶段的继续按钮，从已保存的位置继续。" : "点击继续后执行下一步，已有进度会保留。"}</p>}
   </section>;

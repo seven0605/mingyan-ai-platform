@@ -1,21 +1,17 @@
-// Keep this expression aligned with server/chapters.py; both are checked by shared fixtures.
-const chapterHeading = /^[\uFEFF \t\u3000]*(?:#{1,6}[ \t]+)?((?:第[ \t\u3000]*[0-9０-９零〇一二三四五六七八九十百千万两]{1,16}[ \t\u3000]*[章节回卷部]|楔子|序章|序言|前言|引子|番外|尾声|后记|[Cc][Hh][Aa][Pp][Tt][Ee][Rr][ \t]+[0-9０-９]{1,8})(?:[ \t\u3000:：、.．\-—]+[^\r\n]{0,100})?)[ \t\u3000]*\r?$/gm;
-
-export function countChapters(text: string) {
-  return Array.from(text.matchAll(chapterHeading)).length;
+// File extraction and chapter detection live in the local service. Do not
+// maintain a second chapter grammar in the browser.
+export function manuscriptName(name: string) {
+  return Array.from(name.replace(/\.[^.]+$/, "").trim() || name.trim() || "未命名原文").slice(0, 80).join("");
 }
 
-export function decodeSourceText(buffer: ArrayBuffer): { text: string; encoding: string } {
-  const bytes = new Uint8Array(buffer);
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
-    return { text: new TextDecoder("utf-16le", { fatal: true }).decode(bytes), encoding: "UTF-16 LE" };
-  }
-  if (bytes[0] === 0xfe && bytes[1] === 0xff) {
-    return { text: new TextDecoder("utf-16be", { fatal: true }).decode(bytes), encoding: "UTF-16 BE" };
-  }
-  try {
-    return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), encoding: "UTF-8" };
-  } catch {
-    return { text: new TextDecoder("gb18030", { fatal: true }).decode(bytes), encoding: "GB18030 / GBK" };
-  }
+export function countCharacters(text: string) {
+  let count = 0;
+  for (const _ of text) count++;
+  return count;
 }
+
+export const manuscriptEncodings = [
+  ["auto", "自动识别"], ["utf-8", "UTF-8"], ["gb18030", "GB18030 / GBK"],
+  ["big5", "繁体 Big5"], ["utf-16le", "UTF-16 LE"], ["utf-16be", "UTF-16 BE"],
+  ["shift_jis", "日文 Shift JIS"], ["windows-1252", "西欧 Windows-1252"],
+] as const;

@@ -51,8 +51,8 @@ export function ExportWorkspace({ project, onBack, onOpenVideo }: {
     finally { setBusy(false); }
   }
   return <main className="local-export-page">
-    <button className="text-back" onClick={onBack}><ArrowLeft size={16} /> 返回创作空间</button>
-    <header><h1>成片导出</h1><p>{project ? `${project.name} · 按集数、镜头顺序拼接本机视频` : "请先在创作空间选择项目"}</p></header>
+    <button className="text-back" onClick={onBack}><ArrowLeft size={16} /> 返回首页</button>
+    <header><h1>成片导出</h1><p>{project ? `${project.name} · 按集数、镜头顺序拼接本机视频` : "请先在「我的项目」中选择项目"}</p></header>
     {error ? <p className="local-export-error" role="alert">{error}</p> : null}
     {project ? <>
       <section className="local-export-panel" aria-label="可导出视频批次">

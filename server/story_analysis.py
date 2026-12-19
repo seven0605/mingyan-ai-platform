@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 import re
-from server.chapters import CHAPTER_HEADING as CHAPTER_PATTERN, chapter_index
+from server.chapters import chapter_index
 
 ACTIONS = (
     "说道|问道|答道|喝道|笑道|低声道|沉声道|冷道|怒道|开口|命令|"
@@ -72,10 +72,40 @@ def match_candidates(chapters: list[dict[str, object]], patterns: set[str]) -> d
                    "evidence": evidence[word]} for word in counts}
 
 
+# Speaker/slug cues are suggestions for the local preview, not verified findings.
+_SPEAKER = re.compile(
+    r"^\s*[>*#【\[「『（(]*\s*([^\W\d_][\w·.'’ -]{0,29}?)\s*[】\]」』）)]?"
+    r"(?:\s*[(（【\[][^\n）)】\]]{0,26}[）)】\]])?\s*(?:[:：﹕︰]|——)\s*\S")
+_SLUG = re.compile(r"^\s*(?:第?\d+[-.]\d+\s+|第\S{1,6}[场場]\s*[:：-]?\s*)?"
+                   r"(?:INT\.?/EXT\.?|EXT\b\.?|INT\b\.?|内景|內景|外景|场景|場景)\s*[:：.\-]?\s*(.{1,70})$", re.I)
+_META = set('时间 地点 人物 角色 出场人物 演员 场景 場景 标题 动作 台词 对白 镜头 字幕 画面 音效 旁白 说明 注 音乐 备注'.split())
+
+
 def candidate_seeds(text: str):
     names = set(CHARACTER_PATTERN.findall(text)) | set(ENGLISH_CHARACTER_PATTERN.findall(text))
     names = {name for name in names if name not in STOP_NAMES and not name.endswith(tuple("的地得着了")) and len(set(name)) > 1}
     scenes = {term for term in LOCATION_TERMS if term in text} | set(LOCATION_CONTEXT.findall(text))
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cue = re.fullmatch(r'【([^【】\n]{1,25})】', line)
+        if cue and cue[1] not in _META and not re.match(r'第.*[章节集幕场場]',cue[1]):
+            names.add(cue[1])
+            continue
+        scene = _SLUG.match(line) if len(line)<160 else None
+        if scene:
+            place = re.split(r"\s+[-—–]\s+|\s+(?:日|夜|黄昏|清晨)$", scene[1])[0].strip()
+            if place:
+                scenes.add(place)
+            continue
+        speaker = _SPEAKER.match(line[:160])
+        if speaker:
+            name = speaker[1].strip()
+            if name.endswith(('说道','问道','答道','喊道','开口','说','道','回答','低声道','笑道','叫道','喊','问','答')) and any(name[:i] in names for i in range(1, min(5, len(name)))):
+                continue
+            if name not in _META and not re.match(r'^(?:第.+[章节集幕场場]|chapter\s*\d|ep\.?\s*\d)', name, re.I):
+                names.add(name)
     return names, scenes
 
 

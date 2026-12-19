@@ -6,7 +6,7 @@ from typing import Literal
 from uuid import UUID, uuid4, uuid5
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from server.character_catalog import Name, Quote
+from server.character_catalog import Name, Quote, evidence_issues
 
 
 class AssetObservation(BaseModel):
@@ -43,7 +43,9 @@ def store_observations(connection, run_id, chunk, observations):
 
 
 def ready_choices(connection,state):
-    if connection.execute("SELECT 1 FROM project_longform_evidence_reviews WHERE run_id=? AND status='pending' LIMIT 1", (state['runId'],)).fetchone():return False
+    # A batch must be published; optional citations are independent of image choices.
+    if not state.get('publishedAt'):
+        return False
     rows=connection.execute('SELECT decision FROM project_batch_asset_observations WHERE run_id=?',(state['runId'],)).fetchall()
     library=connection.execute('SELECT payload FROM project_assets WHERE project_id=?',(state['projectId'],)).fetchone()
     assets={a['id']:a for a in json.loads(library['payload'])['items']} if library else {}
@@ -154,8 +156,35 @@ def register_batch_asset_routes(app,database_path,connect,current,persist,view,s
             return view(state,source,connection)
 
 
+def source_notes(connection, state):
+    """Re-evaluate legacy excerpts against their own source, without writing on GET."""
+    reviews = connection.execute(
+        "SELECT payload FROM project_longform_evidence_reviews WHERE run_id=? AND status='pending'",
+        (state['runId'],)).fetchall()
+    if not reviews:
+        return set()
+    retained = connection.execute(
+        'SELECT content FROM project_source_versions WHERE project_id=? AND source_hash=?',
+        (state['projectId'], state['sourceHash'])).fetchone()
+    notes = set()
+    for row in reviews:
+        review = json.loads(row['payload'])
+        issues = review.get('issues', [])
+        if retained and review.get('chunk') and review.get('data'):
+            chunk = review['chunk']
+            source = retained['content'][chunk['start']:chunk['end']]
+            issues = [issue for key in ('characters', 'assets')
+                      for issue in evidence_issues(review['data'].get(key, []), source, key)]
+        for issue in issues:
+            name = issue.get('name')
+            if name:
+                notes.add(name)
+    return notes
+
+
 def apply_batch_reference_choices(connection,project_id,items):
     """Use unambiguous batch choices; require a shot choice when several states apply."""
+    notes_by_run = {}
     runs=[]
     for row in connection.execute('SELECT payload FROM project_longform_runs WHERE project_id=? ORDER BY rowid DESC',(project_id,)):
         state=json.loads(row['payload'])
@@ -169,14 +198,12 @@ def apply_batch_reference_choices(connection,project_id,items):
         if item.episodeNumber<=len(episodes):
             scene=next((s for s in episodes[item.episodeNumber-1]['scenes'] if s['index']==item.sceneIndex),None)
             refs=scene.get('sourceRefs',[]) if scene else []
-        # Review only unresolved source issues that concern assets actually used
-        # by this shot. Unrelated novel findings never hold the entire batch.
-        used_names = {reference.name for reference in item.assetReferences}
-        for review in connection.execute("SELECT payload FROM project_longform_evidence_reviews WHERE run_id=? AND status='pending'", (state['runId'],)):
-            for issue in json.loads(review['payload']).get('issues',[]):
-                if issue.get('name') in used_names:
-                    item.blockingReasons.append(f"{issue['name']} 的原文依据待复核：{issue.get('message','请检查对应依据')}")
-                    item.ready=False
+        # A source excerpt is editorial context, never an image binding.
+        # Only report deferred evidence on preview, outside the job snapshot.
+        if state['runId'] not in notes_by_run:
+            notes_by_run[state['runId']] = source_notes(connection, state)
+        notes = notes_by_run[state['runId']]
+        item.sourceNotes = list(dict.fromkeys(ref.name for ref in item.assetReferences if ref.name in notes))
         choices={};fallback={}
         for row in connection.execute('SELECT decision,payload FROM project_batch_asset_observations WHERE run_id=? AND decision IS NOT NULL',(state['runId'],)):
             choice=json.loads(row['decision'])
@@ -189,8 +216,7 @@ def apply_batch_reference_choices(connection,project_id,items):
         for reference in item.assetReferences:
             candidates=choices.get(reference.assetId,set()) if refs else fallback.get(reference.assetId,set())
             if '' in candidates:
-                item.blockingReasons.append(f"{reference.name} 已登记新资产或新状态，缺少该状态图片")
-                item.ready=False
+                item.block_reference(reference, "noState", f"{reference.name} 已登记新资产或新状态，缺少该状态图片")
             elif len(candidates)>1:
                 reference.requiresStateSelection=True
             elif len(candidates)==1:
@@ -199,5 +225,4 @@ def apply_batch_reference_choices(connection,project_id,items):
                     reference.imageId=option.id;reference.imageUrl=option.url
                     reference.identityMasterId=option.identityMasterId;reference.identityMasterUrl=option.identityMasterUrl
                 else:
-                    item.blockingReasons.append(f"{reference.name} 已选择的状态图片不在本项目资产中")
-                    item.ready=False
+                    item.block_reference(reference, "invalidState", f"{reference.name} 已选择的状态图片不在本项目资产中")

@@ -17,7 +17,7 @@ def test_frontend_and_automation_match_for_all_styles_kinds_and_eras():
             for kind,name in [('character','男值班员'),('character','三位站务员'),('scene','候车大厅'),('prop','铜钥匙')]:
                 item=AssetItem(id=str(uuid4()),kind=kind,name=name,description='性别：男性；提及女儿不改变本人性别' if kind=='character' else '仅本项目资产',visualAnchor='灰色布料或古铜材质，采用明确记录',continuityNotes='按已确认状态保留')
                 cases.append(dict(item=item.model_dump(),standard=AssetStandardSettings(visualStandard=visual,costumeEra=era).model_dump()))
-    result=subprocess.run([shutil.which('node') or 'node','scripts/test-asset-compiler.cjs'],input=json.dumps(cases),text=True,capture_output=True,cwd=ROOT,check=True)
+    result=subprocess.run([shutil.which('node') or 'node','scripts/test-asset-compiler.cjs'],input=json.dumps(cases),encoding='utf-8',capture_output=True,cwd=ROOT,check=True)
     outputs=json.loads(result.stdout)
     for case,out in zip(cases,outputs,strict=True):
         item=AssetItem.model_validate(case['item']);standard=AssetStandardSettings.model_validate(case['standard'])
@@ -32,7 +32,7 @@ def test_frontend_and_automation_match_for_all_styles_kinds_and_eras():
 
 
 def test_exported_rules_match_user_template_and_frontend_source():
-    assert templates()==json.loads((ROOT/'src/lib/assetCardTemplates.json').read_text())
+    assert templates()==json.loads((ROOT/'src/lib/assetCardTemplates.json').read_text(encoding='utf-8'))
     assert templates()['version']=='asset-single-scene-prop-20261202'
     assert '上排头像占45%'  in templates()['templates']['character']
     assert '一张16:9完整场景图片' in templates()['templates']['scene']

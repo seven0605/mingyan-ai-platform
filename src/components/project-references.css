@@ -1,0 +1,9 @@
+.pr-panel{width:100%;min-width:0;box-sizing:border-box;padding:16px 18px;border:1px solid #454267;border-radius:12px;background:#1c1c32;color:#eeeefa;margin:12px 0;overflow-wrap:anywhere}
+.pr-panel p{font-size:13px;line-height:1.65;margin:5px 0;color:#c6c6df}
+.pr-main,.pr-actions,.pr-ready{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.pr-main{justify-content:space-between}
+.pr-ready{color:#81dcc0;font-size:14px}
+.pr-panel summary{cursor:pointer;color:#c0bbff;font-size:13px;margin-top:9px}
+.pr-panel textarea{box-sizing:border-box;width:100%;background:#10101e;color:#eeeefa;border:1px solid #484664;border-radius:8px;padding:10px;resize:vertical;margin:8px 0}
+.pr-panel [role=alert]{color:#ffb9a5;margin-top:8px}
+.pr-actions{margin:10px 0}

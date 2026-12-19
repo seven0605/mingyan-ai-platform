@@ -6,6 +6,7 @@ import threading
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 
 from server.app import create_app
 from server.tests.test_api import FakeAssetTunnel, MemoryCredentialStore
@@ -17,10 +18,10 @@ def test_settings_limits(tmp_path):
         for kind, limit in [("image", 8), ("video", 200)]:
             route = f"/api/settings/{kind}-model"
             for value in (0, -1, 1.5, limit+1):
-                assert client.put(route, json=dict(settings, concurrency=value)).status_code == 422
+                assert client.put(route, headers=owner_headers(client), json=dict(settings, concurrency=value)).status_code == 422
             for value in (1, limit):
-                assert client.put(route, json=dict(settings, concurrency=value)).is_success
-                assert client.get(route).json()["concurrency"] == value
+                assert client.put(route, headers=owner_headers(client), json=dict(settings, concurrency=value)).is_success
+                assert client.get(route, headers=owner_headers(client)).json()["concurrency"] == value
 
 
 @pytest.mark.parametrize("limit", [3, 200])
@@ -52,7 +53,7 @@ def test_independent_videos_reach_limit_and_overflow_waits(tmp_path, limit):
                      model_transport=httpx.MockTransport(handle), asset_tunnel_service=tunnel)
     with TestClient(app) as client:
         settings = dict(baseUrl="https://example.invalid/v1", model="offline", apiKey="fake", concurrency=limit)
-        assert client.put("/api/settings/video-model", json=settings).is_success
+        assert client.put("/api/settings/video-model", headers=owner_headers(client), json=settings).is_success
         pid = client.post("/api/projects", json={"name":"并发测试"}).json()["id"]
         folder = tmp_path / "generated" / pid / "asset"
         folder.mkdir(parents=True)

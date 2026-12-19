@@ -1,19 +1,67 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { EvidenceReview, EvidenceCharacter, EvidenceAsset } from "../types";
 
-export function EvidenceReviewPanel({ review, disabled, onSave }: {
+export function EvidenceReviewPanel({ review, disabled, onSave, onDirty }: {
   review: EvidenceReview; disabled: boolean;
-  onSave: (characters: EvidenceCharacter[], assets: EvidenceAsset[]) => void;
+  onDirty: (dirty: boolean) => void;
+  onSave: (characters: EvidenceCharacter[], assets: EvidenceAsset[], defer?: boolean) => void;
 }) {
   const [characters, setCharacters] = useState(review.data.characters);
   const [assets, setAssets] = useState(review.data.assets ?? []);
   const [removed, setRemoved] = useState(0);
-  return <section className="longform-review evidence-review" aria-label="原文依据待复核">
-    <h3>原文依据待复核 · {review.chunk.title}</h3>
-    <p>{review.assetsOnly ? "有效的原文理解已保存；以下资产暂不进入制作，章节分析和剧本编排可继续。" : "本次模型回复已保留，尚未计入已理解进度。"}请对照原文修正下方称呼或引用，再在本地校验保存，无需重新调用模型。</p>
-    <p>共 {review.issues.length} 处校验提示；只忽略换行和空白差异，改写、拼接和虚构引用仍需修正。校验通过只代表原文可定位，内容含义仍需人工核对。</p>
+  const dirty = JSON.stringify([characters, assets]) !== JSON.stringify([review.data.characters, review.data.assets ?? []]);
+  useEffect(() => {
+    onDirty(dirty);
+    return () => onDirty(false);
+  }, [dirty, onDirty]);
+  const preview = dirty || review.canNormalizeQuotes ? undefined : review.importPreview;
+  const suggestion = dirty ? undefined : review.suggestion;
+  const item = suggestion && review.data[suggestion.category]?.[suggestion.index];
+  const showCorrection = Boolean(suggestion && item) || (review.canNormalizeQuotes && !dirty);
+  function acceptSuggestion() {
+    if (!suggestion || !item || dirty) return;
+    const {category, index, quoteIndex, text} = suggestion;
+    const replace = <T extends EvidenceCharacter | EvidenceAsset>(rows: T[]) =>
+      rows.map((row, i) => i !== index ? row : {
+        ...row, evidence: row.evidence.map((quote, j) => j === quoteIndex ? text : quote),
+      });
+    onSave(category === 'characters' ? replace(characters) : characters,
+           category === 'assets' ? replace(assets) : assets);
+  }
+  return <section tabIndex={-1} data-director-edit={dirty} data-director-pending={dirty} className="longform-review evidence-review" aria-label="原文依据待复核">
+    <h3>{review.canNormalizeQuotes ? "已定位原文" : "原文依据待复核"} · {review.chunk.title}</h3>
+    {preview && <div className="evidence-import">
+      <strong>已找到 {preview.characters} 条人物线索和 {preview.assets} 条资产记录的原文依据</strong>
+      <p>{preview.heldCharacters + preview.heldAssets > 0
+        ? `另有 ${preview.heldCharacters} 条人物线索和 ${preview.heldAssets} 条资产记录需核对，可留到分集规划完成后处理。`
+        : "可采用已有原文依据，不匹配的多余引文不进入索引。"}
+        原文和模型回复都会保留。</p>
+      <button type="button" className="button primary" disabled={disabled}
+        onClick={() => onSave(characters, assets, true)}>保存有效内容，疑点稍后核对</button>
+      <small>只处理本段已保留的回复，不消耗额度，不自动提交下一段。</small>
+    </div>}
+    {Boolean(review.normalizedCount) && !dirty && <p>{review.normalizedCount} 处引文已定位，保存时会还原对应的原文。</p>}
+    {suggestion && item ? <div className="evidence-comparison">
+      <p>请核对「{item.name}」的引文。以下原句在本段只出现一次。</p>
+      <div><strong>模型引文</strong><span>{item.evidence[suggestion.quoteIndex]}</span></div>
+      <div><strong>小说原文</strong><span>{suggestion.text}</span></div>
+      <button type="button" className="button primary" disabled={disabled} onClick={acceptSuggestion}>采用原句并保存本段</button>
+      <p>仅在本机保存，不消耗额度，不会自动继续。也可以展开下方条目自行修改。</p>
+    </div> : review.canNormalizeQuotes && !dirty ? <>
+      <p>已根据上下文找到对应的连续原文，可在下方查看。</p>
+      <button type="button" className="button primary" disabled={disabled} onClick={() => onSave(characters, assets)}>
+        还原引文并保存本段
+      </button>
+      <p>仅在本机校验，不消耗额度，不会自动继续。原文和模型回复都会保留。</p>
+    </> : <>
+      <p>{review.deferred || review.assetsOnly ? "这部分摘录未用于自动判断人物或资产，不影响用已确认的素材制作视频。" : "本段回复已保留。"}请核对称呼和引用，再在本地校验保存，无需再次调用模型。</p>
+      <p>有 {review.issues.length} 处需要核对。可以修改引文，也可以移除没有依据的条目。</p>
+    </>}
     <details><summary>查看本批原文（可复制引用）</summary><pre className="evidence-source">{review.source}</pre></details>
-    <fieldset disabled={disabled}><legend>逐项复核（有问题的条目默认展开）</legend>
+    {dirty && <button className="button secondary compact" disabled={disabled} onClick={()=>{
+      setCharacters(review.data.characters);setAssets(review.data.assets ?? []);setRemoved(0);
+    }}>撤销依据修改</button>}
+    <fieldset disabled={disabled}><legend>{showCorrection ? "查看原始引文" : "逐项复核"}</legend>
       {(["characters", "assets"] as const).map((category) => {
         const items = category === "characters" ? characters : assets;
         const update = (index: number, value: EvidenceCharacter | EvidenceAsset) => {
@@ -22,7 +70,7 @@ export function EvidenceReviewPanel({ review, disabled, onSave }: {
         };
         return <div key={category}><h4>{category === "characters" ? "人物线索" : "制作资产"} · {items.length} 项</h4>
           {items.map((item, index) => {
-            const issues = removed ? [] : review.issues.filter((issue) => issue.category === category && issue.index === index);
+            const issues = removed || showCorrection ? [] : review.issues.filter((issue) => issue.category === category && issue.index === index);
             const label = category === "characters" ? "人物" : { character: "人物资产", scene: "场景资产", prop: "道具资产" }[(item as EvidenceAsset).kind];
             const title = `${label}第${index + 1}项`;
             return <details key={index} open={issues.length > 0 ? true : undefined}>
@@ -48,6 +96,6 @@ export function EvidenceReviewPanel({ review, disabled, onSave }: {
       })}
     </fieldset>
     {removed ? <p role="status">已从待保存结果中移除 {removed} 项；原始模型回复仍保留。保存时会重新校验剩余全部条目。</p> : null}
-    <button className="button primary" disabled={disabled} onClick={() => onSave(characters, assets)}>本地校验并保存本批（不调用模型）</button>
+    {!showCorrection && <button className="button primary" disabled={disabled} onClick={() => onSave(characters, assets)}>本地校验并保存本批（不调用模型）</button>}
   </section>;
 }

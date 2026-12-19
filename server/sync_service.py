@@ -6,10 +6,14 @@ import platform
 import shutil
 import sqlite3
 import threading
+import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
+
+
+from server.device_settings import prepare_transfer
 
 
 SYNC_FOLDER_NAME = "MingyanAI-Sync"
@@ -42,6 +46,7 @@ class CrossDeviceSync:
         self.config_path = data_dir / "sync-device.json"
         self.generated_dir = data_dir / "generated"
         self._lock = threading.RLock()
+        self.settings_lock = threading.RLock()
         self._timer: threading.Timer | None = None
         self._state = "disabled"
         self._error = ""
@@ -332,11 +337,19 @@ class CrossDeviceSync:
             device_dir.mkdir(parents=True, exist_ok=True)
             snapshot = device_dir / "mingyan.sqlite3"
             temporary_snapshot = device_dir / f".mingyan.{uuid4().hex}.tmp"
-            with closing(sqlite3.connect(self.database_path)) as source:
-                with closing(sqlite3.connect(temporary_snapshot)) as destination:
-                    source.backup(destination)
-            self._validate_database(temporary_snapshot)
-            os.replace(temporary_snapshot, snapshot)
+            # The raw backup never lands in the shared folder, even briefly.
+            with tempfile.TemporaryDirectory(prefix=".project-sync-", dir=self.data_dir) as folder:
+                staged = Path(folder) / "projects.sqlite3"
+                with closing(sqlite3.connect(self.database_path)) as source:
+                    with closing(sqlite3.connect(staged)) as destination:
+                        source.backup(destination)
+                prepare_transfer(staged)
+                try:
+                    shutil.copyfile(staged, temporary_snapshot)
+                    self._validate_database(temporary_snapshot)
+                    os.replace(temporary_snapshot, snapshot)
+                finally:
+                    temporary_snapshot.unlink(missing_ok=True)
 
             file_count, total_bytes = self._copy_generated(
                 self.generated_dir, self._sync_root() / "generated"
@@ -393,13 +406,17 @@ class CrossDeviceSync:
             self._validate_database(source_database)
             self._state = "syncing"
             self._error = ""
-            self._copy_generated(self._sync_root() / "generated", self.generated_dir)
-
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            temporary_database = self.data_dir / f".mingyan-import.{uuid4().hex}.tmp"
-            shutil.copy2(source_database, temporary_database)
-            self._validate_database(temporary_database)
-            os.replace(temporary_database, self.database_path)
+            with tempfile.TemporaryDirectory(prefix=".project-import-", dir=self.data_dir) as folder:
+                temporary_database = Path(folder) / "projects.sqlite3"
+                shutil.copyfile(source_database, temporary_database)
+                # Keep this device's endpoints and workflow even when the peer
+                # produced a legacy snapshot containing its own configuration.
+                with self.settings_lock:
+                    prepare_transfer(temporary_database, local=self.database_path)
+                    self._validate_database(temporary_database)
+                    self._copy_generated(self._sync_root() / "generated", self.generated_dir)
+                    os.replace(temporary_database, self.database_path)
             self._config.update(
                 {
                     "lastSyncedAt": str(latest["updatedAt"]),

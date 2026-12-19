@@ -1,4 +1,4 @@
-Unicode true
+﻿Unicode true
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
@@ -12,6 +12,9 @@ SetCompressor /SOLID lzma
 !endif
 !ifndef BUILD_DIR
   !error "BUILD_DIR is required"
+!endif
+!ifndef UNINSTALL_LIST
+  !error "UNINSTALL_LIST is required"
 !endif
 !ifndef OUTPUT_FILE
   !define OUTPUT_FILE "MingyanAI-${APP_VERSION}-Setup.exe"
@@ -59,17 +62,32 @@ Section "安装明琰AI平台" MainSection
   WriteRegStr HKCU "${PRODUCT_UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKCU "${PRODUCT_UNINSTALL_KEY}" "Publisher" "${PRODUCT_PUBLISHER}"
   WriteRegStr HKCU "${PRODUCT_UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${PRODUCT_UNINSTALL_KEY}" "UninstallString" '$"$INSTDIR\Uninstall.exe$"'
+  WriteRegStr HKCU "${PRODUCT_UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${PRODUCT_UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${PRODUCT_UNINSTALL_KEY}" "NoRepair" 1
 SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  nsExec::ExecToLog 'taskkill /IM MingyanAI.exe /F'
+  ReadRegStr $0 HKCU "Software\MingyanAI" "InstallDir"
+  StrCmp $0 "$INSTDIR" current_install
+  MessageBox MB_OK|MB_ICONSTOP "安装目录与当前版本不一致，已停止卸载。" /SD IDOK
+  Abort
+current_install:
+  ; Do not terminate other instances or remove untracked project files.
+  ClearErrors
+  Delete "$INSTDIR\MingyanAI.exe"
+  IfErrors 0 remove_files
+  MessageBox MB_OK|MB_ICONSTOP "请先关闭本次安装的明琰AI平台，再重新卸载。" /SD IDOK
+  Abort
+remove_files:
+  !include "${UNINSTALL_LIST}"
   Delete "$DESKTOP\明琰AI平台.lnk"
-  RMDir /r "$SMPROGRAMS\明琰AI平台"
-  RMDir /r "$INSTDIR"
+  Delete "$SMPROGRAMS\明琰AI平台\明琰AI平台.lnk"
+  Delete "$SMPROGRAMS\明琰AI平台\卸载明琰AI平台.lnk"
+  RMDir "$SMPROGRAMS\明琰AI平台"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
   DeleteRegKey HKCU "${PRODUCT_UNINSTALL_KEY}"
   DeleteRegKey HKCU "Software\MingyanAI"
 SectionEnd

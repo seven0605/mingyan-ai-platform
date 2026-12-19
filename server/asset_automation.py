@@ -6,13 +6,14 @@ image submission or loops on service/authentication failures.
 """
 from __future__ import annotations
 import hashlib
+import re
 import json
 import threading
 from datetime import datetime,timezone
 from uuid import uuid4
 import httpx
 from fastapi import BackgroundTasks,HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from server.asset_card_generation import build_asset_card_messages
 from server.asset_auto_prompt import compile_auto_prompt
 from server.model_reply import retain_chat_response, decode_chat_response, ModelReplyError
@@ -48,11 +49,39 @@ def assert_asset_automation_idle(connection,pid):
 
 
 class StartAssets(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     expectedUpdatedAt: str | None = None
+    assetIds: list[str] | None = None
+    episodeNumber: int | None = Field(default=None, gt=0, strict=True)
+
+
+def requested_assets(c, pid, script, lib, request):
+    # Only the original, unscoped film workflow can omit the ID list.
+    if 'assetIds' not in request.model_fields_set and request.episodeNumber is None:
+        return lib.items
+    ids = request.assetIds
+    if not ids or len(ids) != len(set(ids)) or not request.expectedUpdatedAt:
+        raise HTTPException(422, '请选择需要生成的资产并确认清单版本')
+    wanted = set(ids)
+    items = [item for item in lib.items if item.id in wanted]
+    if len(items) != len(wanted):
+        raise HTTPException(409, '所选资产已变化，请刷新后重新选择')
+    episode = request.episodeNumber
+    if episode is not None:
+        board = c.execute('SELECT payload FROM project_storyboards WHERE project_id=? AND screenplay_updated_at=? AND episode_number=?',
+                          (pid, script['updated_at'], episode)).fetchone()
+        groups = json.loads(board['payload']).get('groups', []) if board else []
+        bound = {aid for group in groups for aid in (group.get('authoredAssetIds') or [])}
+        for item in items:
+            if item.id in bound:
+                continue
+            if not any(int(m[1]) == episode for place in item.appearances if (m := re.search(r'第\s*(\d+)\s*集', place))):
+                raise HTTPException(409, f'选中资产不属于第 {episode} 集，请刷新后重新选择')
+    return items
 
 
 def register_asset_automation_routes(app,database_path,connect,*,library_type,card_result_type,
-        text_credentials,image_credentials,transport,standard_signature,aspect_ratio,is_collective,
+        text_credentials,image_credentials,check_image_batch,transport,standard_signature,aspect_ratio,is_collective,
         process_batch,write_lock,plan_type,plan_item_type):
     guard=threading.Lock();active=set()
 
@@ -165,6 +194,12 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
             if pid in active:return
             active.add(pid)
         try:
+            # Do this before spending text quota on a new batch. Polling an
+            # existing task must remain possible without the model catalogue.
+            with connect(database_path) as c:
+                initial=load(c,pid)
+            if initial and not initial.get('batchId'):
+                check_image_batch()
             while True:
                 with write_lock,connect(database_path) as c:
                     c.execute('BEGIN IMMEDIATE')
@@ -194,7 +229,7 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
                     # Existing manually ready prompts stay exact when the standard matches.
                     signature=standard_signature(lib.standard)
                     if not item.referencePrompt.strip() or item.promptStandardSignature!=signature:
-                        item.referencePrompt=compile_auto_prompt(item,lib.standard,is_collective(item.kind,item.name),aspect_ratio(lib.standard.visualStandard,item.kind,item.name,item.visualAnchor))
+                        item.referencePrompt=compile_auto_prompt(item,lib.standard,is_collective(item.kind,item.name,item.visualAnchor),aspect_ratio(lib.standard.visualStandard,item.kind,item.name,item.visualAnchor))
                         item.promptStandardSignature=signature
                     item.status='confirmed';item.confirmationSource='automation';prepared.append(item)
                 with write_lock,connect(database_path) as c:
@@ -224,7 +259,7 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
             with write_lock,connect(database_path) as c:
                 c.execute('BEGIN IMMEDIATE');state=load(c,pid);state,row,lib,script=assert_step(c,state)
                 if state.get('pauseRequested'):state.update(status='paused',error='进度已保存');store(c,state);return
-                selected=[a for a in lib.items if a.id in state['preparedIds'] and not a.referenceImages]
+                selected=[a for a in lib.items if a.id in state['assetIds'] and a.id in state['preparedIds'] and not a.referenceImages]
                 if not selected and not state.get('batchId'):
                     blocked=len(state.get('blockedPreparation',{}))
                     state.update(status='failed' if blocked else 'completed',error=f'{blocked}项资料在自动补试后仍不完整，请查看具体问题。' if blocked else '')
@@ -290,12 +325,27 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
         with write_lock,connect(database_path) as c:
             c.execute('BEGIN IMMEDIATE');row,lib,script=read_library(c,pid);state=load(c,pid)
             if request.expectedUpdatedAt and request.expectedUpdatedAt!=row['updated_at']:raise HTTPException(409,'资产已在其他页面更新，请刷新后再一键制作')
+            scope = requested_assets(c, pid, script, lib, request)
+            targets = [a for a in scope if not a.referenceImages]
+            target_ids = {a.id for a in targets}
             with guard:running=pid in active
-            if running:return view(c,state)
-            targets=[a for a in lib.items if not a.referenceImages]
+            if running or (state and state['status'] in ('preparing','generating')):
+                if request.assetIds and target_ids != set(state['assetIds']):
+                    raise HTTPException(409, '另一批资产正在制作，本次选择未提交')
+                return view(c,state)
             if not targets:
-                if state:return view(c,state)
-                return dict(status='completed',total=0,prepared=0,completed=0,existingKept=len(lib.items),failed=0,running=0,queued=0,error='',assetIds=[],preparedIds=[],projectId=pid)
+                if request.assetIds is None and state:return view(c,state)
+                return dict(status='completed',total=0,prepared=0,completed=0,existingKept=len(scope),failed=0,running=0,queued=0,error='',assetIds=[],preparedIds=[],projectId=pid)
+            # A paused full-library run must never enlarge an explicit selection.
+            if state and state['status'] != 'completed':
+                prior = set(state['assetIds'])
+                remaining = {a.id for a in lib.items if a.id in prior and not a.referenceImages}
+                if remaining != target_ids:
+                    state = None
+            resume_batch = state.get('batchId') if state and state['status'] != 'completed' else None
+            if c.execute("""SELECT 1 FROM asset_generation_jobs WHERE project_id=? AND batch_id!=?
+                          AND status IN ('queued','running','interrupted') LIMIT 1""", (pid,resume_batch or '')).fetchone():
+                raise HTTPException(409,'上一批图片仍有待处理任务，请先继续原任务或到任务中心核对。本次选择未提交。')
             missing=[]
             if any(not all((a.description.strip(),a.visualAnchor.strip(),a.continuityNotes.strip())) for a in targets):
                 try:text_credentials()
@@ -314,7 +364,7 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
                 if state.get('batchId'):
                     current_by_id={a.id:a for a in lib.items}
                     pending=c.execute("SELECT asset_id,prompt FROM asset_generation_jobs WHERE project_id=? AND batch_id=? AND status!='completed'",(pid,state['batchId'])).fetchall()
-                    if any(j['asset_id'] not in current_by_id or j['prompt']!=current_by_id[j['asset_id']].referencePrompt for j in pending):
+                    if any(j['asset_id'] not in target_ids or j['prompt']!=current_by_id[j['asset_id']].referencePrompt for j in pending):
                         raise HTTPException(409,'待生成资产文字已改变，原任务快照和任务号保留，请核对版本后继续')
                     # Failed jobs get ONE user-authorized new attempt; interrupted
                     # jobs retain provider IDs and resume polling instead of submitting.
@@ -322,7 +372,7 @@ def register_asset_automation_routes(app,database_path,connect,*,library_type,ca
                     c.execute("UPDATE asset_generation_jobs SET status='queued',error='',updated_at=? WHERE project_id=? AND batch_id=? AND status='interrupted' AND provider_task_id!=''",(now(),pid,state['batchId']))
             else:
                 state=dict(id=str(uuid4()),projectId=pid,status='preparing',assetIds=[a.id for a in targets],preparedIds=[],
-                    standard=lib.standard.model_dump(),screenplayVersion=script['updated_at'],existingKept=len(lib.items)-len(targets),error='',pauseRequested=False,createdAt=now())
+                    standard=lib.standard.model_dump(),screenplayVersion=script['updated_at'],existingKept=len(scope)-len(targets),error='',pauseRequested=False,createdAt=now())
             store(c,state);result=view(c,state)
         background_tasks.add_task(work,pid)
         return result

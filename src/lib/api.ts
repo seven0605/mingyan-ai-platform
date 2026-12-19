@@ -13,8 +13,6 @@ import type {
   Screenplay,
   ScreenplayMode,
   Storyboard,
-  StoryboardAspectRatio,
-  StoryboardTargetModel,
   ScriptPlan,
   SourceDocument,
   StoryAnalysis,
@@ -24,15 +22,76 @@ import type {
   VideoModelSettings,
   VideoBackendSettings,
   VideoProductionPlan,
+  VideoQuote,
 } from "../types";
 
-interface NewProjectInput {
+export interface NewProjectInput {
+  creationId: string;
   name: string;
   description: string;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, {
+type OperatorSession = { token:string; expires:number; controller:AbortController };
+let operator:OperatorSession|undefined;
+const privateRequest:RequestInit={cache:"no-store",redirect:"error",credentials:"omit",referrerPolicy:"no-referrer"};
+const sessionPath="/api/operator/session";
+export const operatorEvents=new EventTarget();
+
+export async function authorize(key:string,signal:AbortSignal){
+  const start=Date.now();
+  const response=await fetch(sessionPath,{...privateRequest,signal,method:"POST",headers:{"X-Mingyan-Key":key}});
+  if(!response.ok)throw Error("管理密钥无效，请选择本机的管理密钥文件。");
+  const data=await response.json();
+  if(signal.aborted || typeof data.token!=="string" || !Number.isInteger(data.seconds) || data.seconds<=0)
+    throw Error("验证已中止，请重新选择密钥。");
+  operator={token:data.token,expires:start+data.seconds*1000,controller:new AbortController()};
+  return operator.expires;
+}
+
+export function signOut(){
+  const session=operator;
+  operator=undefined;
+  session?.controller.abort();
+  if(session)void fetch(sessionPath,{...privateRequest,method:"DELETE",headers:{"X-Mingyan-Operator":session.token},keepalive:true}).catch(()=>{});
+}
+
+function expireOperator(){
+  signOut();
+  operatorEvents.dispatchEvent(new Event("expired"));
+}
+
+export async function operatorRequest(path:string,init?:RequestInit){
+  const session=operator;
+  if(!session||!path.startsWith("/api/"))throw Error("请重新验证管理身份");
+  if(Date.now()>=session.expires){
+    expireOperator();
+    throw Error("管理会话已结束");
+  }
+  const signal=init?.signal ? AbortSignal.any([session.controller.signal,init.signal]) : session.controller.signal;
+  const headers=new Headers(init?.headers);
+  headers.set("X-Mingyan-Operator",session.token);
+  const response=await fetch(path,{...init,...privateRequest,headers,signal});
+  if(operator!==session)throw Error("管理会话已结束");
+  if(response.status===403 && response.headers.get("X-Mingyan-Session")==="expired"){
+    expireOperator();
+    throw Error("管理会话已结束");
+  }
+  return response;
+}
+export type Capabilities={
+  text:{configured:boolean};image:{configured:boolean};video:{configured:boolean;model:string};
+  comfy:{model:string};backend:Pick<VideoBackendSettings,"activeBackend"|"configured">;
+};
+export const runtimeModels=()=>request<Capabilities>("/api/runtime/models");
+export const runtimeCatalog=()=>request<{models:Pick<FilmProfile,"model"|"perClipFen"|"perSecondFen">[];limitFen:number;reservedFen:number}>("/api/runtime/catalog");
+
+export class LocalApiError extends Error {
+  constructor(readonly status:number, message:string) { super(message); }
+}
+
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const call = path.startsWith("/api/settings/") ? operatorRequest : fetch;
+  const response = await call(path, {
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -42,19 +101,32 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const payload = (await response.json().catch(() => null)) as { detail?: string } | null;
-    throw new Error(payload?.detail ?? `本地服务请求失败（${response.status}）`);
+    throw new LocalApiError(response.status, payload?.detail ?? `本地服务请求失败（${response.status}）`);
   }
 
   return response.json() as Promise<T>;
 }
 
-export function listProjects() {
-  return request<Project[]>("/api/projects");
+export function listProjects(signal?: AbortSignal) {
+  return request<Project[]>("/api/projects", {signal, cache:"no-store"});
+}
+
+export function listDeletedProjects() {
+  return request<Project[]>("/api/project-trash");
+}
+
+export function deleteProject(id: string) {
+  return request<Project>(`/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export function restoreProject(id: string) {
+  return request<Project>(`/api/project-trash/${encodeURIComponent(id)}/restore`, { method: "POST" });
 }
 
 export function createProject(input: NewProjectInput) {
   return request<Project>("/api/projects", {
     method: "POST",
+    signal: AbortSignal.timeout(20000),
     body: JSON.stringify(input),
   });
 }
@@ -70,10 +142,10 @@ export function getProjectSource(projectId: string) {
   return request<SourceDocument | null>(`/api/projects/${projectId}/source`);
 }
 
-export function saveProjectSource(projectId: string, title: string, content: string) {
+export function saveProjectSource(projectId: string, title: string, content: string, expectedUpdatedAt?:string) {
   return request<SourceDocument>(`/api/projects/${projectId}/source`, {
     method: "PUT",
-    body: JSON.stringify({ title, content }),
+    body: JSON.stringify({ title, content, expectedUpdatedAt }),
   });
 }
 
@@ -81,7 +153,7 @@ export function getProjectAnalysis(projectId: string) {
   return request<StoryAnalysis | null>(`/api/projects/${projectId}/analysis`);
 }
 
-export function analyzeProject(projectId: string, scope: { startChapter: number; chapterCount: number } = { startChapter: 1, chapterCount: 10 }) {
+export function analyzeProject(projectId: string, scope: { startChapter: number; chapterCount: number; expectedSourceUpdatedAt?: string; expectedAnalysisUpdatedAt?: string } = { startChapter: 1, chapterCount: 10 }) {
   return request<StoryAnalysis>(`/api/projects/${projectId}/analysis`, {
     method: "POST", body: JSON.stringify(scope),
   });
@@ -230,13 +302,14 @@ export function getScreenplay(projectId: string) {
 
 export function generateScreenplay(
   projectId: string,
+  expectedUpdatedAt: string,
   input: {
     adaptationMode: ScreenplayMode;
     targetSeconds: 60 | 90 | 120 | 180;
     episodeCount: number;
   },
 ) {
-  return request<Screenplay>(`/api/projects/${projectId}/screenplay`, {
+  return request<Screenplay>(`/api/projects/${projectId}/screenplay?expectedUpdatedAt=${encodeURIComponent(expectedUpdatedAt)}`, {
     method: "POST",
     body: JSON.stringify(input),
   });
@@ -250,7 +323,7 @@ export function saveScreenplay(projectId: string, screenplay: Screenplay) {
     episodes,
     continuityNotes,
   } = screenplay;
-  return request<Screenplay>(`/api/projects/${projectId}/screenplay`, {
+  return request<Screenplay>(`/api/projects/${projectId}/screenplay?expectedUpdatedAt=${encodeURIComponent(screenplay.updatedAt)}`, {
     method: "PUT",
     body: JSON.stringify({
       adaptationMode,
@@ -269,9 +342,9 @@ export function approveScreenplay(projectId: string, options?: { acceptCurrentDr
   });
 }
 
-export function refineScreenplayEpisode(projectId: string, episodeNumber: number) {
+export function refineScreenplayEpisode(projectId: string, episodeNumber: number, expectedUpdatedAt: string) {
   return request<Screenplay>(
-    `/api/projects/${projectId}/screenplay/episodes/${episodeNumber}/refine`,
+    `/api/projects/${projectId}/screenplay/episodes/${episodeNumber}/refine?expectedUpdatedAt=${encodeURIComponent(expectedUpdatedAt)}`,
     { method: "POST" },
   );
 }
@@ -280,22 +353,13 @@ export function getStoryboards(projectId: string) {
   return request<Storyboard[]>(`/api/projects/${projectId}/storyboards`);
 }
 
-export function generateStoryboard(
-  projectId: string,
-  episodeNumber: number,
-  input: { targetModel: StoryboardTargetModel; aspectRatio: StoryboardAspectRatio },
-) {
-  return request<Storyboard>(`/api/projects/${projectId}/storyboards/${episodeNumber}`, {
-    method: "POST",
-    body: JSON.stringify(input),
-  });
-}
-
 export function saveStoryboard(projectId: string, episodeNumber: number, storyboard: Storyboard) {
   const { episodeTitle, styleBible, groups, continuityNotes } = storyboard;
   return request<Storyboard>(`/api/projects/${projectId}/storyboards/${episodeNumber}`, {
     method: "PUT",
     body: JSON.stringify({
+      expectedUpdatedAt: storyboard.updatedAt,
+      expectedContentVersion: storyboard.contentVersion,
       episodeNumber,
       episodeTitle,
       styleBible,
@@ -330,20 +394,28 @@ export function getProjectTasks(projectId: string) {
   return request<ProjectTask[]>(`/api/projects/${projectId}/tasks`);
 }
 
-export function retryProjectTask(projectId: string, taskId: string) {
-  return request<ProjectTask>(`/api/projects/${projectId}/tasks/${taskId}/retry`, {
-    method: "POST",
+export function retryProjectTask(projectId: string, task: ProjectTask) {
+  return request<ProjectTask>(`/api/projects/${projectId}/tasks/${task.id}/retry`, {
+    method: "POST", body: JSON.stringify({expectedUpdatedAt:task.updatedAt}),
   });
 }
 
-export function resumeProjectTasks(projectId: string) {
+export function resumeProjectTasks(projectId: string, tasks: ProjectTask[]) {
   return request<ProjectTask[]>(`/api/projects/${projectId}/tasks/resume`, {
     method: "POST",
+    body: JSON.stringify({expectedInterrupted: Object.fromEntries(tasks.map(t => [t.id, t.updatedAt]))}),
   });
 }
 
-export function extractAssetLibrary(projectId: string) {
-  return request<AssetLibrary>(`/api/projects/${projectId}/assets/extract`, {
+export function extractAssetLibrary(
+  projectId: string, version: string | undefined, screenplay: string, storyboard: string | null,
+) {
+  const query = new URLSearchParams({
+    expectedUpdatedAt: version ?? "",
+    expectedScreenplayUpdatedAt: screenplay,
+    expectedStoryboardUpdatedAt: storyboard ?? "",
+  });
+  return request<AssetLibrary>("/api/projects/" + projectId + "/assets/extract?" + query, {
     method: "POST",
   });
 }
@@ -358,8 +430,21 @@ export function enrichAssetLibrary(
   });
 }
 
+export function saveVideoAssetCard(projectId:string,library:AssetLibrary,item:AssetItem,
+  visit:{episodeNumber:number;contentVersion:string;name:string;kind:string}) {
+  return request<AssetLibrary>("/api/projects/"+projectId+"/assets/"+encodeURIComponent(item.id)+"/video-card",{
+    method:"PUT",
+    body:JSON.stringify({
+      expectedUpdatedAt:library.updatedAt,expectedName:visit.name,expectedKind:visit.kind,
+      episodeNumber:visit.episodeNumber,contentVersion:visit.contentVersion,status:item.status,
+      description:item.description,visualAnchor:item.visualAnchor,continuityNotes:item.continuityNotes,
+      referencePrompt:item.referencePrompt,promptStandardSignature:item.promptStandardSignature,
+    }),
+  });
+}
+
 export function saveAssetLibrary(projectId: string, library: AssetLibrary) {
-  return request<AssetLibrary>(`/api/projects/${projectId}/assets`, {
+  return request<AssetLibrary>(`/api/projects/${projectId}/assets?expectedUpdatedAt=${encodeURIComponent(library.updatedAt)}`, {
     method: "PUT",
     body: JSON.stringify({ items: library.items, standard: library.standard }),
   });
@@ -385,9 +470,10 @@ export function createAssetIdentityMaster(
   assetId: string,
   sourceImageId: string,
   imageData: string,
+  updatedAt: string,
 ) {
   return request<AssetLibrary>(
-    `/api/projects/${projectId}/assets/${assetId}/identity-masters`,
+    `/api/projects/${projectId}/assets/${assetId}/identity-masters?expectedUpdatedAt=${encodeURIComponent(updatedAt)}`,
     {
       method: "POST",
       body: JSON.stringify({ sourceImageId, imageData }),
@@ -399,9 +485,11 @@ export function setPrimaryAssetReferenceImage(
   projectId: string,
   assetId: string,
   imageId: string,
+  updatedAt: string,
+  confirmTemplate = false,
 ) {
   return request<AssetLibrary>(
-    `/api/projects/${projectId}/assets/${assetId}/images/${imageId}/primary`,
+    `/api/projects/${projectId}/assets/${assetId}/images/${imageId}/primary?expectedUpdatedAt=${encodeURIComponent(updatedAt)}${confirmTemplate ? "&confirmTemplate=true" : ""}`,
     { method: "PUT" },
   );
 }
@@ -414,17 +502,33 @@ export function confirmVideoProductionPlan(
   projectId: string,
   itemIds: string[],
   referenceImageIds: Record<string, Record<string, string>>,
+  directorRevision: number | undefined, directorAudio: boolean,
+  source: VideoProductionPlan,
 ) {
   return request<VideoProductionPlan>(`/api/projects/${projectId}/video-plan`, {
     method: "POST",
-    body: JSON.stringify({ itemIds, referenceImageIds }),
+    body: JSON.stringify({ itemIds, referenceImageIds, directorRevision, directorAudio, episodeFocus:source.episodeFocus,
+      expectedPlanUpdatedAt:source.confirmedAt, storyboardUpdatedAt:source.storyboardUpdatedAt,
+      assetLibraryUpdatedAt:source.assetLibraryUpdatedAt }),
   });
 }
 
+export function getQueueReceipt(projectId:string, requestId:string) {
+  return request<{state:"accepted"|"checking"|"unconfirmed";count:number}>(
+    `/api/projects/${projectId}/video-plan/receipts/${requestId}`,
+    { cache:"no-store", signal:AbortSignal.timeout(8000) },
+  );
+}
+
 export function queueVideoProductionPlan(projectId: string, preparation?: {
+  episodeFocus?: VideoProductionPlan["episodeFocus"];
+  requestId?:string; quoteVersion?:string;
+  expectedPlanUpdatedAt?:string|null; expectedScopeIds?:string[]; expectedSegments?:string[][];
+  directorRevision?:number; directorAudio?:boolean;
   autoPrepare: true;
   replaceRejectedBatch?: string;
   testClipCount?: 0 | 1 | 2;
+  testEpisodeNumber?:number;
   autoExport?: boolean;
   continuation?: { sourceBatchId: string; sourceFingerprint: string; acceptSourceClips: true };
   storyboardUpdatedAt: string;
@@ -434,12 +538,13 @@ export function queueVideoProductionPlan(projectId: string, preparation?: {
 }) {
   return request<ProjectTask[]>(`/api/projects/${projectId}/video-plan/queue`, {
     method: "POST",
+    signal: AbortSignal.timeout(90000),
     body: preparation ? JSON.stringify(preparation) : undefined,
   });
 }
 
 export function getAssetTunnelStatus() {
-  return request<AssetTunnelStatus>("/api/settings/asset-tunnel");
+  return request<Pick<AssetTunnelStatus,"installed"|"provider">>("/api/runtime/media");
 }
 
 export function startAssetTunnel(projectId: string) {
@@ -454,8 +559,9 @@ export function stopAssetTunnel(projectId: string) {
   });
 }
 
-export function getLongform(projectId: string) {
-  return request<import("../types").LongformRun | null>(`/api/projects/${projectId}/longform`);
+export function getLongform(projectId: string, reviewId?: string) {
+  const query = reviewId ? "?reviewId=" + encodeURIComponent(reviewId) : "";
+  return request<import("../types").LongformRun | null>(`/api/projects/${projectId}/longform${query}`);
 }
 export function setupLongform(projectId: string, settings: import("../types").LongformSettings) {
   return request<import("../types").LongformRun>(`/api/projects/${projectId}/longform`, {
@@ -465,11 +571,6 @@ export function setupLongform(projectId: string, settings: import("../types").Lo
 export function switchLongformToDirect(projectId: string, run: import("../types").LongformRun) {
   return request<import("../types").LongformRun>(`/api/projects/${projectId}/longform/direct-mode`, {
     method: "POST", body: JSON.stringify({ runId: run.runId, revision: run.revision }),
-  });
-}
-export function quickBuildStoryboards(projectId: string, screenplayUpdatedAt: string, targetModel: string, aspectRatio: string) {
-  return request<Storyboard[]>(`/api/projects/${projectId}/storyboards/quick-build/all`, {
-    method: "POST", body: JSON.stringify({ screenplayUpdatedAt, targetModel, aspectRatio }),
   });
 }
 export function advanceLongform(projectId: string, run: import("../types").LongformRun, batch = false, localOnly = false) {
@@ -537,19 +638,19 @@ export function nextChapterBatch(projectId: string, run: import("../types").Long
 }
 
 export function reviewLongformEvidence(projectId: string, run: import("../types").LongformRun,
-  review: import("../types").EvidenceReview, characters: import("../types").EvidenceCharacter[], assets: import("../types").EvidenceAsset[]) {
+  review: import("../types").EvidenceReview, characters: import("../types").EvidenceCharacter[], assets: import("../types").EvidenceAsset[], deferUnverified = false) {
   return request<import("../types").LongformRun>(`/api/projects/${projectId}/longform/evidence-review`, {
     method: "PUT", body: JSON.stringify({ runId: run.runId, revision: run.revision,
-      reviewId: review.reviewId, reviewVersion: review.reviewVersion, characters, assets }),
+      reviewId: review.reviewId, reviewVersion: review.reviewVersion, characters, assets, deferUnverified }),
   });
 }
 
 export function getAssetAutomation(projectId: string) {
   return request<import("../types").AssetAutomation | null>(`/api/projects/${projectId}/assets/automation`);
 }
-export function startAssetAutomation(projectId: string, expectedUpdatedAt: string) {
+export function startAssetAutomation(projectId: string, expectedUpdatedAt: string, assetIds: string[], episodeNumber?: number) {
   return request<import("../types").AssetAutomation>(`/api/projects/${projectId}/assets/automation`, {
-    method: "POST", body: JSON.stringify({ expectedUpdatedAt }),
+    method: "POST", body: JSON.stringify({ expectedUpdatedAt, assetIds, episodeNumber }),
   });
 }
 export function pauseAssetAutomation(projectId: string) {
@@ -562,9 +663,9 @@ export function repairLongformSourceScope(projectId: string, run: import("../typ
   });
 }
 
-export function getTextChannelAvailability(refresh = false) {
+export function getTextChannelAvailability() {
   return request<{ supported: boolean; available: boolean | null; message: string; code?: string; detail?: string }>(
-    `/api/settings/text-model/availability${refresh ? "?refresh=true" : ""}`,
+    "/api/runtime/availability",
   );
 }
 
@@ -573,19 +674,19 @@ export function getH3PromptTemplate() {
   return request<H3PromptTemplate>("/api/prompt-templates/h3");
 }
 
-export function getSemanticPreview(projectId: string) {
-  return request<import("../components/SemanticPreview").SemanticPreviewData>(`/api/projects/${projectId}/storyboards/semantic-preview`);
-}
-
-
-export function adoptSemanticBoards(projectId: string, versions: { screenplayUpdatedAt: string; storyboardUpdatedAt: string }) {
-  return request(`/api/projects/${projectId}/storyboards/adopt-semantic`, { method: "POST", body: JSON.stringify(versions) });
-}
 export function listStoryboardRevisions(projectId: string) {
-  return request<import("../components/SemanticPreview").StoryboardRevision[]>(`/api/projects/${projectId}/storyboards/revisions`);
+  return request<import("../components/SemanticPreview").StoryboardRevision[]>(`/api/projects/${projectId}/storyboards/revisions`, {cache:"no-store"});
 }
-export function restoreStoryboardRevision(projectId: string, revisionId: string, versions: { screenplayUpdatedAt: string; storyboardUpdatedAt: string }) {
-  return request(`/api/projects/${projectId}/storyboards/revisions/${revisionId}/restore`, { method: "POST", body: JSON.stringify(versions) });
+export function readStoryboardRevision(projectId:string, id:string, episode:number, signal:AbortSignal) {
+  return request<{revisionVersion:string;episodeNumber:number;board:Storyboard|null}>(
+    "/api/projects/"+projectId+"/storyboards/revisions/"+encodeURIComponent(id)+"/episodes/"+episode,
+    {signal,cache:"no-store"});
+}
+export function restoreStoryboardRevision(projectId: string, revisionId: string, versions: {
+  screenplayUpdatedAt:string; storyboardUpdatedAt:string; expectedBoardVersions:Record<number,string>;
+  expectedRevisionVersion:string; episodeNumber?:number;
+}) {
+  return request<{boards:Storyboard[]}>(`/api/projects/${projectId}/storyboards/revisions/${revisionId}/restore`, { method: "POST", body: JSON.stringify(versions) });
 }
 
 export function getLocalExportBatches(projectId: string) {
@@ -616,11 +717,22 @@ export const resumeProduction = (id:string, batch:ProductionStatus) =>
     method:"POST",body:JSON.stringify({expectedFen:batch.unsentFen,expectedCount:batch.interrupted})
   });
 export const getProduction = (id:string) => request<ProductionStatus|null>(`/api/projects/${id}/film/production`);
+export type FilmBoards = {
+  stage:"script"|"storyboard"|"ready";reason:string;total:number;ready:number;
+  missing:number[];local:number[];edited:number[];token:string|null;
+  candidate:{done:number;total:number}|null;
+};
+export const getFilmBoards = (id:string)=>request<FilmBoards>("/api/projects/"+id+"/film/boards");
 export const getFilm = (id:string) => request<FilmState|null>(`/api/projects/${id}/film`);
 export const startFilm = (id:string,options:object) => request<FilmState>(`/api/projects/${id}/film`,{method:"POST",body:JSON.stringify(options)});
-export const previewApi = (id:string,selectedItemIds:string[],referenceImageIds:Record<string,Record<string,string>>) =>
-  request<{clips:{ids:string[];seconds:number;priceFen:number;prompt:string}[];model:string;template:string}|null>(
-    `/api/projects/${id}/video-plan/preview-api`,{method:"POST",body:JSON.stringify({selectedItemIds,referenceImageIds})});
+export const previewApi = (
+  id:string, plan:VideoProductionPlan, selectedItemIds:string[], referenceImageIds:Record<string,Record<string,string>>,
+  directorRevision?:number, directorAudio?:boolean,
+) => request<VideoQuote|null>("/api/projects/"+id+"/video-plan/preview-api", {
+  method:"POST",
+  body:JSON.stringify({selectedItemIds, referenceImageIds, directorRevision, directorAudio, episodeFocus:plan.episodeFocus,
+    storyboardUpdatedAt:plan.storyboardUpdatedAt, assetLibraryUpdatedAt:plan.assetLibraryUpdatedAt}),
+});
 
 export const getSourceSummary = (id:string) =>
   request<Pick<SourceDocument,"title"|"charCount"|"updatedAt">|null>(`/api/projects/${id}/source-summary`);
@@ -634,3 +746,17 @@ export const getFilmCut = (id:string) => request<FilmCut>(`/api/projects/${id}/f
 export const finishFilm = (id:string,fingerprint:string,acceptCharges:boolean) =>
   request<{batchId:string;local:boolean;exportId?:string}>(`/api/projects/${id}/film/finish`,{
     method:"POST",body:JSON.stringify({fingerprint,acceptCharges})});
+
+export function importManuscript(file: File, encoding: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ extension: file.name.split(".").at(-1) ?? "", encoding });
+  return request<{text: string; encoding: string}>("/api/source/import?" + params, {
+    method: "POST", signal, headers: {"Content-Type": "application/octet-stream"},
+    body: file, redirect: "error", cache: "no-store",
+  });
+}
+
+export function previewManuscript(content: string, signal: AbortSignal) {
+  return request<{chapterCount: number}>("/api/source/preview", {
+    method: "POST", signal, body: JSON.stringify({content}), redirect: "error", cache: "no-store",
+  });
+}

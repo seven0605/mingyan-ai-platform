@@ -3,6 +3,7 @@ import json
 import sqlite3
 
 import pytest
+from server.tests.link_support import make_test_link
 from fastapi.testclient import TestClient
 
 from server.local_export import file_hash
@@ -51,7 +52,7 @@ def test_reuse_two_generate_only_episode_tail_and_auto_export_whole_episode(tmp_
         jobs=response.json();assert len(jobs)==context['remainingCount']==2
         assert jobs[0]['batchId']!=source[0]['batchId'] and len(work)==1
         with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:
-            rows=db.execute('select plan_item_id,reference_assets from video_generation_jobs where batch_id=? order by created_at,id',(jobs[0]['batchId'],)).fetchall()
+            rows=db.execute('select plan_item_id,reference_assets from video_generation_jobs where batch_id=? order by created_at, rowid',(jobs[0]['batchId'],)).fetchall()
             assert [r[0] for r in rows]==['e1-g3','e1-g4']
             first_continuity=[r for r in json.loads(rows[0][1]) if r.get('role')=='continuity']
             assert first_continuity[0]['sourceJobId']==source[-1]['id']
@@ -112,7 +113,7 @@ def test_changed_sources_versions_and_cross_project_links_are_rejected_before_pr
         if change=='terminal':video.with_name(source[0]['id']+'-last-frame.png').write_bytes(b'changed')
         if change=='missing_video':video.unlink()
         if change=='symlink':
-            other=tmp_path/'generated'/'other-project.mp4';other.write_bytes(video.read_bytes());video.unlink();video.symlink_to(other)
+            other=tmp_path/'generated'/'other-project.mp4';other.write_bytes(video.read_bytes());video.unlink();make_test_link(video, other)
         if change=='assets':
             with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:db.execute("update project_assets set updated_at='changed' where project_id=?",(prefix.rsplit('/',1)[1],))
         if change=='hold':client.post(prefix+'/video-plan/quality-hold',json={'batchId':source[0]['batchId'],'reason':'新的验收问题'})

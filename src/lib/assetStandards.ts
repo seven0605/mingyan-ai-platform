@@ -26,8 +26,9 @@ export const DEFAULT_ASSET_STANDARD: AssetStandardSettings = {
 
 export const ASSET_PROMPT_TEMPLATE_VERSION = "asset-single-scene-prop-20261202";
 
-export function isCollectiveCharacter(kind: "character" | "scene" | "prop", name: string) {
+export function isCollectiveCharacter(kind: "character" | "scene" | "prop", name: string, details = "") {
   if (kind !== "character") return false;
+  if (/^(?:[2-9２-９]|[1-9][0-9]+|[两二三四五六七八九十数几]+)(?:名|位|个)(?!月)/.test(details.trim())) return true;
   const value = name.trim().normalize("NFKC");
   if (/(?:们|众人|卫众|护卫们|婆子侍女)$/.test(value) || /^(?:一众|一群|众多|众位|若干|多名|成群)/.test(value)) return true;
   const count = /^([0-9一二三四五六七八九十百千万两数几]+)(?:名|位|个|人)/.exec(value)?.[1];
@@ -44,7 +45,7 @@ export function assetAspectRatio(
   name = "",
   details = "",
 ) {
-  if (isCollectiveCharacter(kind, name)) return "16:9";
+  if (isCollectiveCharacter(kind, name, details)) return "16:9";
   void standard; // The card format is independent of the selected visual style.
   if (kind === "prop") return propAspectRatio(name, details);
   return kind === "scene" ? "16:9" : "9:16";

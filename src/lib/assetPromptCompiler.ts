@@ -9,12 +9,17 @@ export interface CompiledAssetPrompt {
   eraLabel: string | null;
 }
 
+export function assetTemplate(item: AssetItem, settings: AssetStandardSettings) {
+  const collective = isCollectiveCharacter(item.kind, item.name, item.visualAnchor);
+  return collective ? data.groupTemplate : data.templates[item.kind].replaceAll("{{name}}", item.name).replaceAll("{{aspectRatio}}", assetAspectRatio(settings.visualStandard,item.kind,item.name,item.visualAnchor));
+}
+
 /** User asset-card rules shared with the packaged automation worker. */
 export function compileAssetPrompt(item: AssetItem, settings: AssetStandardSettings): CompiledAssetPrompt {
-  const collective = isCollectiveCharacter(item.kind, item.name);
+  const collective = isCollectiveCharacter(item.kind, item.name, item.visualAnchor);
   const era = settings.costumeEra === "auto" ? null
     : (data.eraLabels as Record<string, string>)[settings.costumeEra] ?? settings.costumeEra;
-  const template = collective ? data.groupTemplate : data.templates[item.kind].replaceAll("{{name}}", item.name).replaceAll("{{aspectRatio}}", assetAspectRatio(settings.visualStandard,item.kind,item.name,item.visualAnchor));
+  const template = assetTemplate(item, settings);
   const restriction = collective ? "仅补充本群体的明确人数、个体区别与服装。"
     : item.kind === "character" ? "单人同身份、同一主造型与妆发；其他剧情人物不入画，多种剧情状态不混搭。"
     : item.kind === "scene" ? "场景图只呈现固定空间、动线、建筑、陈设、材质与光源，禁止任何人物、人体、服装或表演。"

@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 TUNNEL_URL_PATTERN = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 CONTENT_TYPES = {
+    ".mp4": "video/mp4", ".webm":"video/webm", ".mov":"video/quicktime",
     ".mp3": "audio/mpeg",
     ".wav": "audio/wav",
     ".png": "image/png",

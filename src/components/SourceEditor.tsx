@@ -1,5 +1,5 @@
 import { ArrowLeft, BrainCircuit, Check, FileText, FileUp, Save, ScrollText, WandSparkles } from "lucide-react";
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   analyzeProject,
   approveScreenplay,
@@ -21,17 +21,26 @@ import type {
   SourceDocument,
   StoryAnalysis,
 } from "../types";
-import { countChapters, decodeSourceText } from "../lib/sourceText";
+import { importManuscript, previewManuscript } from "../lib/api";
+import { countCharacters, manuscriptEncodings, manuscriptName } from "../lib/sourceText";
 import { LongformWorkspace } from "./LongformWorkspace";
 import { ScreenplayPanel } from "./ScreenplayPanel";
 import { ScriptPlanPanel } from "./ScriptPlanPanel";
 import { StoryAnalysisPanel } from "./StoryAnalysisPanel";
 
 interface SourceEditorProps {
+  directorStep?: 0 | 1;
+  directorNote?: string;
+  onScopeEdit?: () => void;
+  onAddNote?: (snippet: string) => void;
   project?: Project;
   onBack: () => void;
   onCreateProject: () => void;
-  onAdvanceToStoryboard: () => Promise<void>;
+  onAdvanceToStoryboard: (approvedVersion:string) => Promise<void>;
+}
+
+function validPreviewStart(start = 1, count = 1) {
+  return Number.isInteger(start) && start >= 1 && start <= count ? start : 1;
 }
 
 function formatCount(value: number) {
@@ -39,17 +48,22 @@ function formatCount(value: number) {
 }
 
 export function SourceEditor({
+  directorStep, directorNote, onAddNote, onScopeEdit,
   project,
   onBack,
   onCreateProject,
   onAdvanceToStoryboard,
 }: SourceEditorProps) {
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const sourceError = useRef<HTMLDivElement>(null);
+  const sourceSummary = useRef<HTMLElement>(null);
+  const revealAfterParse = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const longformRef = useRef<HTMLDivElement>(null);
   const screenplayRef = useRef<HTMLDivElement>(null);
   const [sourceExpanded, setSourceExpanded] = useState(false);
   const [analysisChapterStart, setAnalysisChapterStart] = useState(1);
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useState(project?.name ?? "");
   const [content, setContent] = useState("");
   const [savedSource, setSavedSource] = useState<SourceDocument | null>(null);
   const [analysis, setAnalysis] = useState<StoryAnalysis | null>(null);
@@ -60,6 +74,7 @@ export function SourceEditor({
   const [episodeCount, setEpisodeCount] = useState(3);
   const [loading, setLoading] = useState(Boolean(project));
   const [saving, setSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [generatingPlan, setGeneratingPlan] = useState(false);
   const [generatingScreenplay, setGeneratingScreenplay] = useState(false);
@@ -72,7 +87,25 @@ export function SourceEditor({
   const [longformBusy, setLongformBusy] = useState(false);
   const [importEncoding, setImportEncoding] = useState<string | null>(null);
   const deferredContent = useDeferredValue(content);
-  const currentChapterCount = useMemo(() => countChapters(deferredContent), [deferredContent]);
+  const currentCharCount = useMemo(() => countCharacters(deferredContent), [deferredContent]);
+  const [encoding, setEncoding] = useState("auto");
+  const reading = useRef<AbortController | null>(null);
+  const [preview, setPreview] = useState<{content: string; count: number} | null>(null);
+  const chapters = savedSource?.content === content ? savedSource.chapterCount
+    : preview?.content === content ? preview.count : null;
+  useEffect(() => {
+    if (!deferredContent || deferredContent === savedSource?.content || deferredContent.length > 500000) {
+      setPreview(null);
+      return;
+    }
+    const abort = new AbortController();
+    const timer = window.setTimeout(() => {
+      previewManuscript(deferredContent, abort.signal).then(value => {
+        if (!abort.signal.aborted) setPreview({content: deferredContent, count: value.chapterCount});
+      }).catch(() => { if (!abort.signal.aborted) setPreview(null); });
+    }, 450);
+    return () => { window.clearTimeout(timer); abort.abort(); };
+  }, [deferredContent, savedSource?.content]);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -87,6 +120,9 @@ export function SourceEditor({
     }
 
     let active = true;
+    setImporting(false);
+    setImportEncoding(null);
+    setEncoding("auto");
     batchRefineProject.current = project.id;
     setBatchRefining(false);
     setRefiningEpisode(null);
@@ -101,7 +137,8 @@ export function SourceEditor({
       .then(([source, savedAnalysis, savedScriptPlan, savedScreenplay]) => {
         if (!active) return;
         setSavedSource(source);
-        setSourceExpanded(!source);
+        setSourceExpanded(directorStep === 0 || !source);
+        if (directorStep === 0) setAnalysisChapterStart(validPreviewStart(savedAnalysis?.coverage?.chapterStart, source?.chapterCount));
         setAnalysis(savedAnalysis);
         setScriptPlan(savedScriptPlan);
         setScreenplay(savedScreenplay);
@@ -123,9 +160,28 @@ export function SourceEditor({
 
     return () => {
       active = false;
+      reading.current?.abort();
       batchRefineProject.current = null;
     };
-  }, [project]);
+  }, [project?.id]);
+
+  // A repeated parse can return the same revision. Only reveal a result in
+  // response to the user's action, never when loading a saved project.
+  useLayoutEffect(() => {
+    if (!revealAfterParse.current || analyzing) return;
+    revealAfterParse.current = false;
+    reveal(error ? sourceError.current : resultHeading.current);
+  }, [analyzing, analysis, error]);
+
+  function reveal(target: HTMLElement | null) {
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "start" });
+  }
+
+  function reviewSource() {
+    setSourceExpanded(true);
+    requestAnimationFrame(() => reveal(sourceSummary.current));
+  }
 
   if (!project) {
     return (
@@ -141,7 +197,10 @@ export function SourceEditor({
   }
 
   const hasChanges = title !== (savedSource?.title ?? project.name) || content !== (savedSource?.content ?? "");
-  const currentCharCount = content.length;
+  const maxChapter = savedSource?.chapterCount || 1;
+  const savedStart = validPreviewStart(analysis?.coverage?.chapterStart, maxChapter);
+  const scopeDirty = directorStep === 0 && analysisChapterStart !== savedStart;
+  const invalidStart = !Number.isInteger(analysisChapterStart) || analysisChapterStart < 1 || analysisChapterStart > maxChapter;
   const analysisStale = Boolean(
     analysis && savedSource && (analysis.sourceUpdatedAt !== savedSource.updatedAt || Boolean(analysis.coverage && analysis.coverage.chapterStart !== analysisChapterStart)),
   );
@@ -160,19 +219,31 @@ export function SourceEditor({
   const importFile = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    if (hasChanges && !window.confirm("导入将替换尚未保存的原文和标题。继续导入吗？")) {
+      event.target.value = "";
+      return;
+    }
+    const controller = new AbortController();
+    reading.current = controller;
+    setImporting(true);
     setError(null);
     try {
-      if (file.size > 40 * 1024 * 1024) throw new Error("TXT 文件超过40MB，请按卷拆成独立项目或精简重复内容");
-      const { text, encoding } = decodeSourceText(await file.arrayBuffer());
-      if (Array.from(text).length > 20_000_000) throw new Error("整本原文超过2000万字符，请按卷拆分");
+      if (file.size > 40 * 1024 * 1024) throw new Error("文件超过 40 MB，请按卷拆分。");
+      const result = await importManuscript(file, encoding, controller.signal);
+      if (controller.signal.aborted) return;
       setSourceExpanded(true);
-      setImportEncoding(encoding);
-      setTitle(file.name.replace(/\.txt$/i, ""));
-      setContent(text);
+      setImportEncoding(result.encoding);
+      setTitle(manuscriptName(file.name));
+      setContent(result.text);
+      setAnalysisChapterStart(1);
     } catch (error: unknown) {
-      setError(error instanceof Error ? error.message : "无法读取文件，请使用 UTF-8、GB18030/GBK 或带 BOM 的 UTF-16 TXT。");
+      if (!controller.signal.aborted) setError(error instanceof Error ? error.message : "无法读取文件，请检查格式或切换编码。");
     } finally {
       event.target.value = "";
+      if (reading.current === controller) {
+        reading.current = null;
+        setImporting(false);
+      }
     }
   };
 
@@ -181,11 +252,13 @@ export function SourceEditor({
     setSaving(true);
     setError(null);
     try {
-      const source = await saveProjectSource(project.id, title.trim(), content);
+      const source = await saveProjectSource(project.id, title.trim(), content, savedSource?.updatedAt ?? "");
       setSavedSource(source);
+      if (directorStep === 0) setAnalysisChapterStart(start => validPreviewStart(start, source.chapterCount));
       setTitle(source.title);
       setContent(source.content);
-      setSourceExpanded(false);
+      setSourceExpanded(directorStep === 0);
+      return source;
     } catch (saveError: unknown) {
       setError(saveError instanceof Error ? saveError.message : "原文保存失败");
     } finally {
@@ -194,11 +267,19 @@ export function SourceEditor({
   };
 
   const runAnalysis = async () => {
-    if (!savedSource || hasChanges) return;
+    if (loading || importing || saving || analyzing) return;
+    revealAfterParse.current = directorStep === 0;
     setAnalyzing(true);
     setError(null);
     try {
-      setAnalysis(await analyzeProject(project.id, { startChapter: analysisChapterStart, chapterCount: 10 }));
+      const source = hasChanges ? await save() : savedSource;
+      if (!source) return;
+      onScopeEdit?.();
+      setAnalysis(await analyzeProject(project.id, {
+        startChapter: validPreviewStart(analysisChapterStart, source.chapterCount), chapterCount: 10,
+        expectedSourceUpdatedAt: source.updatedAt,
+        expectedAnalysisUpdatedAt: analysis?.updatedAt ?? "",
+      }));
     } catch (analysisError: unknown) {
       setError(analysisError instanceof Error ? analysisError.message : "结构分析失败");
     } finally {
@@ -220,11 +301,15 @@ export function SourceEditor({
   };
 
   const runScreenplay = async () => {
-    if (!savedSource || hasChanges || !scriptPlan || scriptPlanStale) return;
+    if (!savedSource || hasChanges || !scriptPlan || scriptPlanStale || writing || approvingScreenplay) return;
+    if (screenplayRef.current?.querySelector('[data-director-edit="true"]')) {
+      setError("请先保存或取消当前剧本修改。");
+      return;
+    }
     setGeneratingScreenplay(true);
     setError(null);
     try {
-      setScreenplay(await generateScreenplay(project.id, {
+      setScreenplay(await generateScreenplay(project.id, screenplay?.updatedAt ?? "", {
         adaptationMode: screenplayMode,
         targetSeconds,
         episodeCount,
@@ -252,11 +337,15 @@ export function SourceEditor({
 
   const approveCurrentScreenplay = async () => {
     if (!screenplay) return;
+    if (hasChanges || longformBusy || longformRef.current?.querySelector('[data-director-edit="true"]')) {
+      throw new Error("请先保存或撤销原文和本批修改，并等待处理完成后再确认剧本。");
+    }
     setApprovingScreenplay(true);
     setError(null);
     try {
-      setScreenplay(await approveScreenplay(project.id, { acceptCurrentDraft: true, expectedUpdatedAt: screenplay.updatedAt }));
-      await onAdvanceToStoryboard();
+      const approved=await approveScreenplay(project.id, { acceptCurrentDraft: true, expectedUpdatedAt: screenplay.updatedAt });
+      setScreenplay(approved);
+      await onAdvanceToStoryboard(approved.updatedAt);
     } catch (approveError: unknown) {
       const error = approveError instanceof Error ? approveError : new Error("逐场剧本确认失败");
       setError(error.message);
@@ -267,10 +356,11 @@ export function SourceEditor({
   };
 
   const refineEpisode = async (episodeNumber: number) => {
+    if (!screenplay) return;
     setRefiningEpisode(episodeNumber);
     setError(null);
     try {
-      setScreenplay(await refineScreenplayEpisode(project.id, episodeNumber));
+      setScreenplay(await refineScreenplayEpisode(project.id, episodeNumber, screenplay.updatedAt));
     } catch (refineError: unknown) {
       const error = refineError instanceof Error ? refineError : new Error("单集 AI 定稿失败");
       setError(error.message);
@@ -287,10 +377,12 @@ export function SourceEditor({
     batchRefineProject.current = project.id;
     setBatchRefining(true); setBatchRefineProgress({ done: 0, total: targets.length }); setError(null);
     try {
+      let version=screenplay.updatedAt;
       for (const [index, number] of targets.entries()) {
         if (batchRefineProject.current !== project.id) return;
         setRefiningEpisode(number);
-        const saved = await refineScreenplayEpisode(project.id, number);
+        const saved = await refineScreenplayEpisode(project.id, number, version);
+        version=saved.updatedAt;
         if (batchRefineProject.current !== project.id) return;
         setScreenplay(saved); setBatchRefineProgress({ done: index + 1, total: targets.length });
       }
@@ -303,7 +395,7 @@ export function SourceEditor({
   };
 
   const productionSection = (
-<div ref={longformRef} key="batch-production">{savedSource ? <LongformWorkspace key={project.id} projectId={project.id} sourceUpdatedAt={savedSource.updatedAt} sourceChapterCount={savedSource.chapterCount}
+<div ref={longformRef} key="batch-production" inert={approvingScreenplay || savingScreenplay || generatingScreenplay || refiningEpisode!==null}>{savedSource ? <LongformWorkspace director={directorStep===1} key={project.id} projectId={project.id} sourceUpdatedAt={savedSource.updatedAt} sourceChapterCount={savedSource.chapterCount}
         screenplayApproved={screenplay?.status === "approved" && !screenplayStale}
         onReviewScreenplay={() => screenplayRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })}
         blocked={hasChanges || generatingPlan || generatingScreenplay || saving || analyzing || refiningEpisode !== null || savingScreenplay || approvingScreenplay}
@@ -318,7 +410,7 @@ export function SourceEditor({
   );
   const ScriptContainer = screenplay?.sourceScopeIssue ? "details" : "div";
   const screenplaySection = (
-<div key="batch-screenplay" ref={screenplayRef} className="workflow-final-script">
+<div key="batch-screenplay" ref={screenplayRef} className="workflow-final-script" inert={generatingScreenplay || generatingPlan || longformBusy}>
       {screenplay ? (
         <ScriptContainer className={screenplay.sourceScopeIssue ? "workflow-reference" : undefined}>
         {screenplay.sourceScopeIssue ? <summary>错误旧稿（保留供查阅，不用于制作）</summary> : null}
@@ -341,31 +433,41 @@ export function SourceEditor({
       </div>
   );
 
+  const scriptPanels = screenplay && !screenplay.sourceScopeIssue && screenplay.status === "draft" && !screenplayStale
+    ? [screenplaySection, productionSection] : [productionSection, screenplaySection];
+  const writing = saving || importing || analyzing || longformBusy || savingScreenplay || generatingPlan
+    || generatingScreenplay || refiningEpisode !== null || batchRefining;
+  const pending = hasChanges || loading || writing;
+  const chapterLabel = !content ? "待导入" : chapters == null ? "保存时核对" : chapters ? chapters + " 章 / 集" : "全文处理";
+  if (directorStep === 1) return <main data-director-view={screenplay?.updatedAt ?? ""} className="source-editor-page" data-director-pending={pending} data-director-edit={!loading && hasChanges} data-director-busy={writing || approvingScreenplay}>
+    {error && <div className="service-alert source-alert" role="alert">{error}</div>}
+    {loading ? <p>正在读取剧本…</p> : scriptPanels}
+  </main>;
   return (
-    <main className="source-editor-page">
+    <main data-director-view={analysis?.updatedAt ?? ""} className="source-editor-page"
+      data-edit-label={scopeDirty?"章节范围":"原文与标题"} data-director-scope-dirty={scopeDirty} data-director-pending={pending || scopeDirty} data-director-edit={!loading && (hasChanges || scopeDirty)} data-director-busy={writing || approvingScreenplay}>
       <header className="source-heading">
         <div>
           <button className="source-back" type="button" onClick={onBack}>
-            <ArrowLeft size={16} /> 返回创作空间
+            <ArrowLeft size={16} /> 返回首页
           </button>
-          <h1>原文与剧本</h1>
+          <h1>{directorStep === 0 ? "导入小说或剧本" : "原文与剧本"}</h1>
           <p>{project.name} · 按步骤制作当前批，完成后再继续后续章节</p>
         </div>
         <div className="source-actions">
           <input
             ref={fileInputRef}
-            className="visually-hidden"
+            className="visually-hidden" aria-label="选择原文文件" tabIndex={-1}
             type="file"
-            accept=".txt,text/plain"
             onChange={importFile}
           />
-          <button className="button secondary" type="button" disabled={loading || longformBusy} onClick={() => fileInputRef.current?.click()}>
-            <FileUp size={17} /> 导入 TXT
+          <button className="button secondary" type="button" disabled={loading || writing || approvingScreenplay} onClick={() => fileInputRef.current?.click()}>
+            <FileUp size={17} /> {importing ? "正在本机读取…" : "导入文件"}
           </button>
           <button
             className="button primary"
             type="button"
-            disabled={loading || longformBusy || !hasChanges || !title.trim() || !content.trim() || saving}
+            disabled={loading || writing || approvingScreenplay || !hasChanges || !title.trim() || !content.trim() || saving}
             onClick={save}
           >
             {saving ? <Save size={17} /> : <Check size={17} />}
@@ -374,29 +476,39 @@ export function SourceEditor({
         </div>
       </header>
 
-      {error ? <div className="service-alert source-alert" role="alert">{error}</div> : null}
+      {error ? <div ref={sourceError} tabIndex={-1} className="service-alert source-alert" role="alert">{error}</div> : null}
 
       <details className="source-input-section" open={sourceExpanded} onToggle={(event) => setSourceExpanded(event.currentTarget.open)}>
-        <summary><strong>1 · 导入并保存原文</strong><span>{savedSource ? `已保存 · ${formatCount(savedSource.charCount)} 字符 · ${savedSource.chapterCount} 章` : "请先导入 TXT 或粘贴原文"}{hasChanges ? " · 有未保存修改" : ""}</span></summary>
+        <summary ref={sourceSummary}><strong>1 · 导入并保存原文</strong><span>{content ? <>{hasChanges ? "未保存" : "已保存"} · {formatCount(currentCharCount)} 字符 · {chapterLabel}</> : "导入文件或粘贴小说、剧本"}</span></summary>
         <div className="source-layout">
         <section className="source-document" aria-label="原文编辑器">
           <label className="source-title-field">
             <span>原文标题</span>
-            <input value={title} onChange={(event) => setTitle(event.target.value)} disabled={loading || longformBusy} />
+            <input value={title} onChange={(event) => setTitle(event.target.value)} disabled={loading || writing || approvingScreenplay} />
           </label>
           <textarea
             className="source-textarea"
             aria-label="原文内容"
             value={content}
-            onChange={(event) => setContent(event.target.value)}
-            disabled={loading || longformBusy}
-            placeholder={loading ? "正在加载原文…" : "导入 TXT 文件，或在这里粘贴小说原文。"}
+            onChange={(event) => {setContent(event.target.value); setAnalysisChapterStart(1); setImportEncoding(null);}}
+            disabled={loading || writing || approvingScreenplay}
+            placeholder={loading ? "正在加载原文…" : "可以直接粘贴小说、剧本或字幕。没有章节标题时，按全文处理。"}
             spellCheck={false}
           />
         </section>
 
         <aside className="source-inspector">
           <h2>文本概览</h2>
+          <details className="manuscript-options">
+            <summary>文件格式与编码</summary>
+            <p>可导入纯文本、Markdown、字幕、DOCX、ODT、EPUB、HTML、FDX、XLSX 和 CSV。Mac 还支持 DOC、RTF、PDF、图片识字。单文件最多 40 MB、2000 万字符。</p>
+            <label>纯文本编码
+              <select value={encoding} disabled={writing} onChange={e => setEncoding(e.target.value)}>
+                {manuscriptEncodings.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              </select>
+            </label>
+            <p>出现乱码时，切换编码后重新导入。内容只在本机读取，检查后再保存。</p>
+          </details>
           {importEncoding ? <small role="status">已按 {importEncoding} 读取，请检查原文预览后保存。</small> : null}
           {content.length > 60000 ? <p>长篇已保留完整原文。从第2步继续制作当前批。后续章节会保留在原文中。</p> : null}
           <div className="source-stat">
@@ -405,7 +517,7 @@ export function SourceEditor({
           </div>
           <div className="source-stat">
             <span>识别章节</span>
-            <strong>{savedSource && !hasChanges ? savedSource.chapterCount : currentChapterCount} 章</strong>
+            <strong>{chapterLabel}</strong>
           </div>
           <div className="source-stat">
             <span>保存状态</span>
@@ -413,7 +525,21 @@ export function SourceEditor({
               {hasChanges ? "有未保存修改" : savedSource ? "已保存到本机" : "尚未保存"}
             </strong>
           </div>
-          <details className="source-check-tools"><summary>可选：检查章节识别（不生成剧本）</summary><div className="source-next-step">
+          {directorStep === 0 ? <div className="dr-parse">
+            <label>预览从第 <input type="number" aria-label="预览起始章节" min={1} max={maxChapter}
+              disabled={!savedSource || hasChanges || writing || loading} aria-invalid={invalidStart}
+              value={analysisChapterStart || ""} onChange={e => {setAnalysisChapterStart(Number(e.target.value)); onScopeEdit?.();}}/> 章开始</label>
+            <p aria-live="polite">{hasChanges ? "确认稿件后即可保存并在本机解析，不消耗额度。" : invalidStart ? `请输入 1 至 ${maxChapter} 之间的整数。`
+              : scopeDirty && analysis ? "更换范围并解析后，需重新确认后续步骤。已有剧本和制作批次会保留。"
+              : "本机每次预览最多 10 章。制作范围在编剧页设置。"}</p>
+            <div className="longform-actions">
+              <button className="button primary" disabled={loading || writing || !title.trim() || !content.trim() || (!hasChanges && invalidStart)} onClick={runAnalysis}>
+                <BrainCircuit size={18}/>{analyzing ? "解析中…" : hasChanges ? "保存并解析原文" : "解析原文"}</button>
+              {analysis && !pending && !analysisStale && !scopeDirty && !error &&
+                <button type="button" className="text-action" onClick={() => reveal(resultHeading.current)}>查看解析结果</button>}
+              {scopeDirty && <button className="button secondary compact" disabled={writing} onClick={()=>{setAnalysisChapterStart(savedStart); onScopeEdit?.();}}>恢复原范围</button>}
+            </div>
+          </div> : <><details className="source-check-tools"><summary>可选：检查章节识别（不生成剧本）</summary><div className="source-next-step">
             <BrainCircuit size={19} />
             <div>
               <strong>当前批章节范围检查</strong>
@@ -431,15 +557,17 @@ export function SourceEditor({
           </div>
           </details>
           <button className="button primary" type="button" disabled={!savedSource || hasChanges || longformBusy}
-            onClick={() => { setSourceExpanded(false); longformRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>继续第2步：制作当前批</button>
+            onClick={() => { setSourceExpanded(false); longformRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }}>继续第2步：制作当前批</button></>}
         </aside>
       </div>
       </details>
 
-      {screenplay && !screenplay.sourceScopeIssue && screenplay.status === "draft" && !screenplayStale
-        ? [screenplaySection, productionSection] : [productionSection, screenplaySection]}
+      {directorStep === 0 ? (analysis && <StoryAnalysisPanel key={analysis.updatedAt} analysis={analysis} stale={analysisStale || hasChanges || scopeDirty}
+        headingRef={resultHeading} onReviewSource={reviewSource} showComplete={!error && !pending && !scopeDirty && !analysisStale}
+        directorNote={directorNote} onAddNote={pending || scopeDirty || analysisStale ? undefined : onAddNote}/>) : <>
+      {scriptPanels}
       <details className="workflow-reference"><summary>可选参考：原文章节检查结果（不是剧本）</summary>
-        {analysis ? <StoryAnalysisPanel analysis={analysis} stale={analysisStale} onOpenLongform={() => longformRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
+        {analysis ? <StoryAnalysisPanel key={analysis.updatedAt} analysis={analysis} stale={analysisStale} onOpenLongform={() => longformRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })} />
           : <p>尚未运行本地章节检查。此检查可以跳过，直接使用上方当前批制作流程。</p>}
       </details>
       <details className="workflow-reference legacy-workflow"><summary>旧版短篇入口（独立旧流程，仅适用于6万字符以内）</summary>
@@ -509,6 +637,7 @@ export function SourceEditor({
 </div>
         {scriptPlan ? <details><summary>查看已保存的旧版策划</summary><ScriptPlanPanel plan={scriptPlan} stale={scriptPlanStale} /></details> : null}
       </details>
+      </>}
     </main>
   );
 }

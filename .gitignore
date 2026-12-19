@@ -20,3 +20,6 @@ data/
 
 # Local manuscripts and reports are not application source.
 /*.docx
+
+# Local licensed director packs are separate from the public presets.
+/server/prompts/sumu/

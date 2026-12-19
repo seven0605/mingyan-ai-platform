@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 
 from server import happywan, production, local_export
 from server.app import connect, utc_now
@@ -19,7 +20,7 @@ from server.tests.test_local_export import synthetic_media
 def prepare(c, root, count, status='interrupted'):
     video(c)
     profile = happywan.catalog(root).models[0]
-    assert c.put('/api/settings/video-model', json=dict(
+    assert c.put('/api/settings/video-model', headers=owner_headers(c), json=dict(
         baseUrl=profile.baseUrl, model=profile.model, concurrency=12, apiKey='offline')).is_success
     pid = c.post('/api/projects', json={'name':'离线压力测试'}).json()['id']
     folder = root/'generated'/pid/'asset'
@@ -157,7 +158,7 @@ def test_tunnel_and_download_recovery(tmp_path,synthetic_media,monkeypatch):
 
 @pytest.mark.parametrize('count', [10,30,100] if os.getenv('MINGYAN_STRESS')=='1' else [3])
 def test_from_source_through_episode_exports(tmp_path,synthetic_media,count):
-    from server.tests.test_film_h8 import configure, image_config
+    from server.tests.test_film_h8 import configure, image_config, director_candidate, step
     service=Service(synthetic_media)
     with TestClient(app(tmp_path,service,limit=1000000)) as c:
         configure(c)
@@ -168,6 +169,15 @@ def test_from_source_through_episode_exports(tmp_path,synthetic_media,count):
         text=''.join(f'第{n}章 来信\n'+('值班员在站台查看信件。\n'*100) for n in range(1,12))
         src=c.put(base+'/source',json={'title':'来信','content':text}).json()
         options=dict(sourceUpdatedAt=src["updatedAt"],acceptCharges=True,episodes=count,textFen=10,imageFen=10)
+        assert c.post(base+'/film',json=dict(options,scriptOnly=True)).is_success
+        assert c.get(base+'/film').json()['status']=='paused'
+        assert not service.created and not service.assets.submissions
+        assert not c.get(base+'/storyboards').json()
+        run=director_candidate(c,base,service)
+        assert len(service.director.shots)==count*4
+        adopted=step(c,base,run,"adopt").json()
+        assert len(adopted)==count and all(board["directorSkill"]["id"]=="h8" for board in adopted)
+        options["boardToken"]=c.get(base+"/film/boards").json()["token"]
         assert c.post(base+'/film',json=options).is_success
         state=c.get(base+'/film').json()
         assert state['status']=='completed',state['message']

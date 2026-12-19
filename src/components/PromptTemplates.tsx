@@ -15,7 +15,7 @@ export function PromptTemplates({ onBack }: { onBack: () => void }) {
     return () => { active = false; };
   }, []);
   return <main className="h3-template-page">
-    <button className="source-back" type="button" onClick={onBack}><ArrowLeft size={16} />返回创作空间</button>
+    <button className="source-back" type="button" onClick={onBack}><ArrowLeft size={16} />返回首页</button>
     <header><h1>提示词模板</h1><p>查看当前生图与视频使用的创作规则。</p></header>
     <section className="h3-template-card" aria-label="当前生图资产卡模板">
       <div className="h3-template-title"><h2><FileText size={20} />{assetTemplate.name}</h2><span className="h3-template-enabled"><CheckCircle2 size={16} />生图已启用</span></div>

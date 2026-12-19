@@ -33,7 +33,7 @@ def test_selected_period_and_continuity_do_not_leak_to_next_project():
 
 
 def test_project_sized_workflow_routes_both_axes_without_changing_weights():
-    original=json.loads(Path('workflows/pika-h3-flex-ref2va-768p.json').read_text())
+    original=json.loads(Path('workflows/pika-h3-flex-ref2va-768p.json').read_text(encoding='utf-8'))
     workflow=project_sized_h3_workflow(original)
     assert project_sized_h3_workflow(workflow)==workflow
     for width,height,expected in [(1280,720,(1344,768)),(720,1280,(768,1344))]:

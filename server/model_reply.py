@@ -67,10 +67,21 @@ def text_content(value):
     return ''
 
 
-def json_start(text):
+def json_start(text, *, single_object=False):
     text = text.strip().lstrip('\ufeff')
     # Discard a separately marked reasoning section, never parse its examples.
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.S).strip()
+    if single_object:
+        # Strip only marked leading reasoning. Do not mine an unfinished
+        # thought, or silently remove text from a quoted video prompt.
+        text = re.sub(r'^(?:<think>.*?</think>\s*)+', '', text, flags=re.S|re.I)
+        if re.search(r'</?(?:think|reasoning)\b',text,re.I):
+            raise ModelReplyError("reasoning", "模型回复含未分离的推理内容，本组未采用")
+        # A recognized heading is not an array. Never peel a partial list
+        # or arbitrary bracketed text to get to an inner shot.
+        text = re.sub(r'^\[\s*(?:分镜结果|分镜头提示词|导演分镜|分镜|JSON|输出结果)\s*\]\s*:?\s*',
+                      '', text, count=1, flags=re.I)
+    else:
+        text = re.sub(r'<think>.*?</think>', '', text, flags=re.S).strip()
     if text.startswith('```'):
         text = re.sub(r'^```(?:json)?\s*', '', text, count=1, flags=re.I)
     if text.startswith('"'):
@@ -136,7 +147,42 @@ def complete_episode_prefix(text, *, array_key='episodes', identity_keys=('episo
     return entries
 
 
-def decode_chat_response(retained, *, episode_list=False, list_key=None):
+def _json_punctuation(text):
+    """Repair only the container syntax, never punctuation inside dialogue."""
+    result = []
+    quoted = escaped = False
+    symbols = dict(zip("｛｝［］：，", "{}[]:,"))
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "\ufeff\u200b\u2060":
+            continue
+        elif char.isspace():
+            char = " "
+        else:
+            char = symbols.get(char, char)
+        result.append(char)
+    return "".join(result)
+
+
+def _unique_fields(pairs):
+    # Keep the error independent of provider-supplied keys and text.
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ModelReplyError("duplicate_field", "同一分镜对象有重复字段，请核对模型原文后只保留一份")
+        result[key] = value
+    return result
+
+
+def decode_chat_response(retained, *, episode_list=False, list_key=None, multiline_strings=False, single_object=False):
     if retained.get('refusal'):
         raise ModelReplyError('refusal', '文本服务拒绝生成本次内容')
     if 'invalidEnvelope' in retained or retained.get('invalidEnvelopeType') or retained.get('missingChoices'):
@@ -148,11 +194,17 @@ def decode_chat_response(retained, *, episode_list=False, list_key=None):
             '模型达到输出长度上限，但没有返回可用正文' if limited else '模型没有返回正文；不会把推理过程当成剧本')
     if limited and not (episode_list or list_key):
         raise ModelReplyError('output_limit', '模型回复达到输出长度上限；本步分析结果不完整，未采用该结果')
-    cleaned = json_start(text)
+    if re.search(r'[｛｝［］：，\ufeff\u200b\u2060\u3000]', text):
+        text = _json_punctuation(text)
+    cleaned = json_start(text, single_object=single_object)
     try:
-        data, end = json.JSONDecoder().raw_decode(cleaned)
+        # Some directors emit literal line breaks or tabs inside long video prompts.
+        # Keep those characters verbatim. Never complete a truncated document.
+        allow_lines = multiline_strings and not re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', cleaned)
+        decoder = json.JSONDecoder(strict=not allow_lines, object_pairs_hook=_unique_fields if single_object else None)
+        data, end = decoder.raw_decode(cleaned)
         trailing = cleaned[end:].strip().removeprefix('```').strip()
-        if trailing.startswith(('{', '[')):
+        if trailing.startswith(('{', '[')) or (single_object and re.search(r'\{|\[\s*[\[\]{}]', trailing)):
             raise ModelReplyError('multiple_json', '模型返回了多个独立JSON结果，无法确定应采用哪一个')
     except json.JSONDecodeError as error:
         if (limited and episode_list) or list_key:
@@ -163,6 +215,10 @@ def decode_chat_response(retained, *, episode_list=False, list_key=None):
         if limited:
             raise ModelReplyError('output_limit', '模型回复达到输出长度上限，正文已截断；不采用未完成内容') from error
         raise ModelReplyError('json_format', f'模型返回的JSON格式不完整（第{error.lineno}行、第{error.colno}列）') from error
+    if single_object and isinstance(data,list):
+        if len(data)!=1 or not isinstance(data[0],dict):
+            raise ModelReplyError("json_root","本组需返回唯一分镜对象，不能从多个结果中猜选")
+        data=data[0]
     if isinstance(data, list) and (episode_list or list_key):
         data = {list_key or 'episodes': data}
     if not isinstance(data, dict):

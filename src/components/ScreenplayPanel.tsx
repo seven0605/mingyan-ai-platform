@@ -160,7 +160,7 @@ export function ScreenplayPanel({
   };
 
   return (
-    <section className="screenplay-panel" aria-label="逐场剧本结果">
+    <section className="screenplay-panel" inert={saving} data-director-edit={dirty} data-director-pending={dirty || saving || batchRefining || refiningEpisode !== null} aria-label="逐场剧本结果">
       <header className="screenplay-heading">
         <div>
           <div className="screenplay-title-line">

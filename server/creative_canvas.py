@@ -7,8 +7,8 @@ from threading import Lock, Thread
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile, BadZipFile
 
-import httpx
 from fastapi import HTTPException
+from server.canvas_mcp import Bridge
 
 PORTS = {"studio": 18631, "classic": 18632}
 BUNDLE = Path(__file__).with_name("canvas") / "editor.zip"
@@ -24,17 +24,32 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.send_error(403)
         return False
 
-    def respond(self, body, mime, status=200):
+    def respond(self, body, mime, status=200, *, etag=None, size=None):
         self.send_response(status)
         self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(body)))
+        if status != 304:
+            self.send_header("Content-Length", str(len(body) if size is None else size))
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "frame-ancestors http://127.0.0.1:* http://localhost:*")
+        self.send_header("Content-Security-Policy", (
+            "default-src 'self'; connect-src 'self' blob: data:; "
+            "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' blob:; "
+            "img-src 'self' blob: data:; media-src 'self' blob: data:; "
+            "style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+            "worker-src 'self' blob:; frame-src 'self' blob:; "
+            "object-src 'none'; form-action 'none'; base-uri 'none'; "
+            "frame-ancestors http://127.0.0.1:* http://localhost:*"
+        ))
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        if self.command != "HEAD" and body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # Rapid navigation can cancel an in-flight static asset.
+                pass
 
     def do_GET(self):
         if not self.check_host():
@@ -42,15 +57,8 @@ class EditorHandler(BaseHTTPRequestHandler):
         name = unquote(urlsplit(self.path).path).lstrip("/")
         if ".." in name.split("/") or "\\" in name:
             return self.send_error(404)
-        if name == "__classic" and self.server.edition == "studio":
-            try:
-                url = self.server.canvas.open("classic")["url"]
-            except HTTPException:
-                return self.send_error(503)
-            self.send_response(302)
-            self.send_header("Location", url)
-            self.end_headers()
-            return
+        if name == "__classic":
+            return self.send_error(404)
         # Original plugin loader adds a fresh instance ID before the client path.
         if name.startswith("__plugin_dev__/"):
             parts = name.split("/", 4)
@@ -60,13 +68,20 @@ class EditorHandler(BaseHTTPRequestHandler):
         elif not name or "text/html" in self.headers.get("Accept", "") and not Path(name).suffix:
             name = "index.html"
         try:
-            body = self.server.archive.read(self.server.edition + "/" + name)
+            entry = self.server.archive.getinfo(self.server.edition + "/" + name)
         except KeyError:
             return self.send_error(404)
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         if name.endswith((".js", ".mjs")):
             mime = "text/javascript"
-        self.respond(body, mime)
+        # Revalidate without inflating the ZIP member. Keep both origins stable
+        # so local IndexedDB content stays available across app upgrades.
+        etag = f'W/"{self.server.edition}-{entry.CRC:x}-{entry.file_size:x}"'
+        validators = {tag.strip() for tag in self.headers.get("If-None-Match", "").split(",")}
+        if etag in validators or "*" in validators:
+            return self.respond(b"", mime, 304, etag=etag)
+        body = b"" if self.command == "HEAD" else self.server.archive.read(entry)
+        self.respond(body, mime, etag=etag, size=entry.file_size)
 
     do_HEAD = do_GET
 
@@ -86,68 +101,41 @@ class EditorHandler(BaseHTTPRequestHandler):
             if not self.server.canvas.models:
                 return self.send_error(403)
             return self.server.canvas.models.handle(self,self.path[len("/bridge/models/"):])
-        if self.server.edition == "studio" and self.path in {"/bridge/media","/bridge/blob","/bridge/mcp","/bridge/result","/bridge/poll","/bridge/disconnect"}:
-            token = self.headers.get("X-Canvas-Session","")
-            if not token or not self.server.canvas.mcp:
+        # Local canvas only. Never mount the project RPC, upload proxy or model
+        # controls here. No socket is opened until an explicit connection.
+        if self.server.edition=="studio" and self.path in (
+                "/bridge/connect","/bridge/disconnect","/bridge/poll","/bridge/result"):
+            if self.headers.get("X-Mingyan-Canvas")!="1" or self.headers.get("Content-Type")!="application/json":
                 return self.send_error(403)
+            action=self.path.split("/")[-1]
+            bridge=self.server.canvas.mcp
             try:
-                size = int(self.headers.get("Content-Length","0"))
-                if not 0 < size <= 2_000_000:
+                size=int(self.headers.get("Content-Length","0"))
+                if not 0<size<=(2**20 if action=="result" else 512):
                     return self.send_error(413)
-                data = json.loads(self.rfile.read(size))
-                if not isinstance(data,dict):
-                    return self.send_error(400)
-                if self.path == "/bridge/blob":
-                    bridge = self.server.canvas.mcp
-                    stream, mime, size = bridge.media_file(token, data.get("key"))
-                    with stream:
-                        self.send_response(200)
-                        self.send_header("Content-Type", mime)
-                        self.send_header("Content-Length", str(size))
-                        self.send_header("Cache-Control", "no-store")
-                        self.send_header("X-Content-Type-Options", "nosniff")
-                        self.end_headers()
-                        while bridge.valid(token) and (chunk := stream.read(256*1024)):
-                            self.wfile.write(chunk)
-                    return
-                result = self.server.canvas.mcp.browser(self.path[8:], token, data)
-                if result is None:
-                    return self.respond(b"", "application/json", 202)
-                return self.respond(json.dumps(result, ensure_ascii=False).encode(), "application/json")
-            except FileNotFoundError:
-                return self.send_error(404)
-            except (ValueError, RecursionError):
+                data=json.loads(self.rfile.read(size))
+                if not isinstance(data,dict):raise ValueError()
+                if action=="connect":
+                    cid=data.get("canvasId")
+                    if (set(data)-{"canvasId","access"} or data.get("access","read") not in ("read","edit")
+                            or not isinstance(cid,str) or not 0<len(cid)<=160):
+                        raise ValueError()
+                    result=bridge.bind(cid,cid,data.get("access")=="edit")
+                else:
+                    result=bridge.browser(action,self.headers.get("X-Canvas-Session"),data)
+                return self.respond(json.dumps(result).encode(),"application/json")
+            except (RecursionError,ValueError):
                 return self.send_error(400)
             except HTTPException as exc:
-                return self.send_error(exc.status_code)
-        if self.path != "/__media-upload":
-            return self.send_error(403)
-        content_type = self.headers.get("Content-Type", "")
-        if not content_type.startswith("multipart/form-data;") or "boundary=" not in content_type:
-            return self.send_error(415)
-        try:
-            size = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            return self.send_error(400)
-        if not 0 < size <= 128 * 1024 * 1024:
-            return self.send_error(413)
-        body = self.rfile.read(size)
-        if len(body) != size:
-            return self.send_error(400)
-        try:
-            # Only the explicit temporary-media action from the original editors.
-            upstream = httpx.post("https://uguu.se/upload", content=body,
-                                  headers={"Content-Type": content_type}, timeout=120)
-        except httpx.HTTPError:
-            return self.send_error(502)
-        self.respond(upstream.content, "application/json", upstream.status_code)
+                return self.respond(json.dumps(dict(detail=exc.detail)).encode(),"application/json",exc.status_code)
+        self.send_error(403)
 
 
 class CanvasHost:
     def __init__(self):
         self.servers = {}
         self.models = None
-        self.mcp = None
+        self.mcp = Bridge(str,None,None,None)
         self.lock = Lock()
 
     def open(self, edition):
@@ -175,11 +163,10 @@ class CanvasHost:
             return {"url": "http://" + self.servers[edition].authority + "/canvas"}
 
     def close(self):
-        if self.mcp:
-            self.mcp.close()
         with self.lock:
             for server in self.servers.values():
                 server.shutdown()
                 server.server_close()
                 server.archive.close()
             self.servers.clear()
+            self.mcp.close()

@@ -67,14 +67,14 @@ export function mingyanTools(projectId){
         }
     })]));
 }
-async function handle(s,job){
+async function handle(s,job,local=false){
     const snapshot=current();
-    if(!snapshot||job.canvasId!==s.canvasId||snapshot.projectId!==s.canvasId||s!==session)throw new Error();
+    if(!snapshot||job.canvasId!==s.canvasId||snapshot.projectId!==s.canvasId||s.stop.signal.aborted||(!local&&s!==session))throw new Error();
     const {name,input}=job;
     const run=(tool,input)=>executeCanvasTool(tool,input,s.canvasId,s.stop.signal);
     if(name==="canvas_get_state"||name==="canvas_get_nodes")return run(name,input);
     if(!s.edit)throw new Error();
-    if(name==="canvas_import_media")return importEpisode(s,input.episode);
+    if(!local&&name==="canvas_import_media")return importEpisode(s,input.episode);
     if(name==="canvas_create_text_nodes")return run(name,input);
     if(name==="canvas_move_nodes"){
         if(!input.items.every(i=>snapshot.nodes.some(n=>n.id===i.id)))throw new Error();
@@ -185,4 +185,74 @@ export function ConfigExternalAgent(){
         <p role="status">{message}</p>
         <button className="rounded border px-3 py-2" onClick={disconnect}>断开 MCP</button>
     </div>;
+}
+
+// Standalone desktop control. Never starts an agent or grants access to a
+// Mingyan project. The connection belongs to this one visible canvas.
+export function LocalCanvasMcp(){
+    const canvasId=useAgentStore(state=>state.canvasContext?.snapshot?.projectId);
+    const [state,setState]=useState("");
+    const [err,setErr]=useState("");
+    const [requested,setRequested]=useState("");
+    const [edit,setEdit]=useState(false);
+    const active=Boolean(canvasId && canvasId===requested);
+    useEffect(()=>{
+        if(!canvasId||!active)return;
+        const ctl=new AbortController();
+        let token="";
+        async function request(action,payload={}){
+            const close=action==="disconnect";
+            const response=await fetch("/bridge/"+action,{
+                method:"POST",redirect:"error",credentials:"omit",cache:"no-store",
+                headers:{"Content-Type":"application/json","X-Mingyan-Canvas":"1","X-Canvas-Session":token},
+                signal:close?undefined:ctl.signal,keepalive:close,body:JSON.stringify(payload)
+            });
+            if(!response.ok)throw Error((await response.json().catch(()=>({}))).detail||"画布连接已断开");
+            return response.json();
+        }
+        async function connect(){
+            setState("连接中…");
+            token=(await request("connect",{canvasId,access:edit?"edit":"read"})).token;
+            ctl.signal.throwIfAborted();
+            setState(edit?"MCP 已连接 · 可编辑":"MCP 已连接 · 只读");
+            while(!ctl.signal.aborted){
+                const job=await request("poll");
+                if(!job.id)continue;
+                let reply;
+                try{
+                    reply={result:await handle({canvasId,edit,stop:ctl},job,true)};
+                }catch{reply={error:true}}
+                if(!ctl.signal.aborted)await request("result",{id:job.id,...reply});
+            }
+        }
+        function end(){
+            if(ctl.signal.aborted)return;
+            ctl.abort();
+            if(token)void request("disconnect").catch(()=>{});
+        }
+        function hide(){end();setRequested("")}
+        window.addEventListener("pagehide",hide);
+        void connect().catch(e=>{
+            if(!ctl.signal.aborted){setErr(e.message||"连接中断");setRequested("")}
+        });
+        return ()=>{window.removeEventListener("pagehide",hide);end()};
+    },[active,canvasId,edit]);
+    useEffect(()=>{setRequested("");setErr("")},[canvasId]);
+    if(!canvasId)return null;
+    return <div style={{display:"flex",alignItems:"center",gap:6,fontSize:13}}>
+        {err&&<span role="status">{err}</span>}
+        {active?<button type="button" aria-pressed="true" title="点击断开本机 MCP"
+            style={{color:"#92f3c0",background:"#23232b",cursor:"pointer",borderRadius:8,padding:"6px 11px",border:"1px solid #555563"}}
+            onClick={e=>{if(e.nativeEvent.isTrusted)setRequested("")}}>
+            {state||"连接中…"}
+        </button>:<>
+            <button type="button" title="允许本机 MCP 查看本画布、新建和修改文字、移动节点。切换或关闭画布即断开"
+                style={{color:"#fff",background:"#51468d",cursor:"pointer",borderRadius:8,padding:"6px 10px"}}
+                onClick={e=>{if(e.nativeEvent.isTrusted){setState("");setErr("");setEdit(true);setRequested(canvasId)}}}>
+                MCP 编辑
+            </button>
+            <button type="button" title="只允许本机 MCP 查看本画布" style={{cursor:"pointer",padding:5}}
+                onClick={e=>{if(e.nativeEvent.isTrusted){setState("");setErr("");setEdit(false);setRequested(canvasId)}}}>MCP 只读</button>
+        </>}
+    </div>
 }

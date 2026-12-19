@@ -138,6 +138,8 @@ def local_socket():
 
 
 def relay(name, data):
+    if not hasattr(socket, "AF_UNIX") or not hasattr(os, "getuid"):
+        raise ValueError("当前平台未提供本地连接")
     with socket.socket(socket.AF_UNIX) as conn:
         conn.settimeout(110 if name == "canvas_import_media" else 18)
         conn.connect(str(local_socket()))
@@ -173,7 +175,7 @@ class Bridge:
     def listen(self):
         if self.listener:
             return
-        if not hasattr(socket, "AF_UNIX"):
+        if not hasattr(socket, "AF_UNIX") or not hasattr(os, "getuid"):
             raise HTTPException(503, "当前平台未提供本地连接")
         root = self.path.parent
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -263,6 +265,8 @@ class Bridge:
                 raise ValueError("画布已变化，请先读取 canvas_get_state")
             if name not in {"canvas_get_state","canvas_get_nodes"} and not session["edit"]:
                 raise ValueError("当前画布只允许读取")
+            if name=="canvas_import_media" and self.media is None:
+                raise ValueError("当前仅连接画布，没有绑定剧集项目。请从画布上传素材。")
             if self.pending:
                 raise ValueError("另一个画布操作尚未结束")
             job = {"id":secrets.token_hex(16),"name":name,"input":data,"canvasId":session["canvasId"]}

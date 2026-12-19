@@ -16,7 +16,8 @@ from fastapi import BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from server import canvas_models, happywan, production
+from server import video_providers as providers
+from server import canvas_models, happywan, production, hosted_assets, project_media
 from server.local_export import inspect_clip, request_auto_export
 
 
@@ -93,11 +94,11 @@ def check(pack,available):
         require(not re.search(r'@视频\s*\d',c.prompt),'暂不支持视频作为参考')
 
 
-def resolve(folder,info):
+def resolve(folder,info,*,cached=False):
     key=info['key']
     require(re.fullmatch(r'[0-9a-f]{64}\.(?:png|jpeg|webp|mp3|wav|mp4)',key),'素材编号错误')
     file=folder/key
-    require(file.is_file() and not file.is_symlink() and file.resolve().parent==folder.resolve(),'本地素材缺失')
+    require(project_media.size(file,folder.parent) and project_media.matches(file,cached=cached),'本地素材缺失或内容已变化')
     return file
 
 
@@ -181,7 +182,18 @@ def compile_clip(c,voices,media):
     return prompt,refs
 
 
-def register(app,path,root,connect,now,settings,backend,run,credentials,transport):
+class Reissue(BaseModel):
+    batch: str
+    confirmedRefunds: dict[str, str] = Field(min_length=1, max_length=100)
+    expectedFen: int = Field(ge=1, strict=True)
+    acceptCharges: Literal[True]
+
+
+def receipt_hash(task):
+    return hashlib.sha256(task.encode()).hexdigest() if task else ""
+
+
+def register(app,path,root,connect,now,settings,backend,run,credentials,transport,*,library_only=True):
     route='/api/projects/{pid}/film/prepared'
     def folder(pid):
         return root/'generated'/pid/'prepared'
@@ -201,9 +213,12 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
         todo=[c for c in pack.clips if not c.video and not c.hold]
         price=sum(profile.price(c.seconds) for c in todo) if profile else 0
         revision=hashlib.sha256(json.dumps([data,bid,profile.model_dump() if profile else None],sort_keys=True).encode()).hexdigest()
-        jobs={r[0]:dict(status=r[1],url=r[2],error=r[3],receipt=bool(r[4])) for r in db.execute(
-            'SELECT plan_item_id,status,result_url,error,provider_task_id FROM video_generation_jobs WHERE project_id=? AND batch_id=?',(pid,bid))}
-        return dict(**data,batch=bid,jobs=jobs,revision=revision,expectedFen=price,model=profile.model if profile else '',
+        jobs={r[0]:dict(status=r[1],url=r[2],error=r[3],receipt=bool(r[4]),pending=bool(r[5]),
+            estimateFen=r[6], attempts=r[7], receiptHash=receipt_hash(r[4])) for r in db.execute(
+            """SELECT j.plan_item_id,j.status,j.result_url,j.error,j.provider_task_id,r.pending,r.estimate_fen,r.attempts
+               FROM video_generation_jobs j LEFT JOIN api_video_requests r ON r.job_id=j.id
+               WHERE j.project_id=? AND j.batch_id=?""",(pid,bid))}
+        return dict(**data,libraryOnly=library_only or hosted_assets.enabled(root),batch=bid,jobs=jobs,revision=revision,expectedFen=price,model=profile.model if profile else '',
                     seconds=sum(c.seconds for c in todo),count=len(todo))
 
     @app.get(route)
@@ -215,7 +230,7 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
         with connect(path) as db:
             data,_=load(db,pid)
             require(data and any(v['key']==key for v in data['media'].values()),'素材不属于当前项目')
-        return FileResponse(resolve(folder(pid),{'key':key}))
+        return FileResponse(resolve(folder(pid),{'key':key},cached=True))
 
     def editable(db,pid,revision):
         db.execute('BEGIN IMMEDIATE')
@@ -223,30 +238,59 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
         require(result and not result['batch'] and result['revision']==revision,'制作已启动或版本已改变，请刷新')
         return dict(pack=result['pack'],media=result['media'])
 
+    def require_empty_project(db, pid):
+        require(not load(db,pid)[0], '本项目已导入')
+        for table in ('project_sources','video_generation_jobs','project_assets','project_storyboards','film_runs'):
+            require(not db.execute(f'SELECT 1 FROM {table} WHERE project_id=? LIMIT 1',(pid,)).fetchone(),
+                    '请在空项目中导入')
+
+    def publish_package(pid, staged, data):
+        with connect(path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            require_empty_project(db, pid)
+            db.execute('INSERT INTO prepared_films(project_id,payload) VALUES(?,?)',(pid,json.dumps(data,ensure_ascii=False)))
+            result = snapshot(db,pid)
+            destination = folder(pid)
+            require(project_media.safe_folder(destination, creating=True), '请检查项目素材目录')
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            if not destination.exists():
+                staged.rename(destination)
+            else:
+                # Old failed imports may have left files here. Keep existing
+                # content, but only reuse a file when its actual digest matches.
+                for file in staged.iterdir():
+                    target = destination/file.name
+                    if target.exists() or target.is_symlink():
+                        require(project_media.size(target, destination.parent), '请检查项目素材文件')
+                        with target.open('rb') as stream:
+                            require(hashlib.file_digest(stream,'sha256').hexdigest()==file.stem,
+                                    '本机同名素材内容不符，请检查项目素材目录')
+                    else:
+                        file.rename(target)
+            return result
+
     @app.post(route+'/import')
     async def ingest(pid:str,request:Request):
         require(request.headers.get('content-type')=='application/zip' and 0<int(request.headers.get('content-length',0))<=1024**3,'请选择小于 1 GB 的分镜 ZIP')
         with connect(path) as db:
-            require(not load(db,pid)[0],'本项目已导入')
-        import tempfile
+            require_empty_project(db,pid)
         from starlette.concurrency import run_in_threadpool
-        folder(pid).mkdir(parents=True,exist_ok=True)
-        with tempfile.TemporaryFile() as tmp:
-            async for chunk in request.stream():
-                require(tmp.tell()+len(chunk)<=1024**3,'文件过大')
-                tmp.write(chunk)
-            data=await run_in_threadpool(parse_package,tmp,folder(pid))
+        # Validate outside generated/ so rejected packages never appear in
+        # project media or in the next cross-device snapshot.
+        with tempfile.TemporaryDirectory(prefix=".prepared-",dir=root) as workspace:
+            staged = Path(workspace)/"media"
+            staged.mkdir()
+            with tempfile.TemporaryFile() as tmp:
+                async for chunk in request.stream():
+                    require(tmp.tell()+len(chunk)<=1024**3,'文件过大')
+                    tmp.write(chunk)
+                data=await run_in_threadpool(parse_package,tmp,staged)
             for c in data['pack']['clips']:
                 if c['prior']:
                     require(not c['video'] and all(re.fullmatch('[a-f0-9]{64}',k) for k in c['prior']),'原单关联无效')
                     c['hold']=True
                 else:require(not c['hold'],'缺少待核对原单')
-        with connect(path) as db:
-            db.execute('BEGIN IMMEDIATE')
-            require(not load(db,pid)[0] and all(not db.execute('SELECT 1 FROM '+t+' WHERE project_id=? LIMIT 1',(pid,)).fetchone()
-                for t in ('project_sources','video_generation_jobs','project_assets','project_storyboards','film_runs')),'请在空项目中导入')
-            db.execute('INSERT INTO prepared_films(project_id,payload) VALUES(?,?)',(pid,json.dumps(data,ensure_ascii=False)))
-            return snapshot(db,pid)
+            return await run_in_threadpool(publish_package,pid,staged,data)
 
     @app.patch(route)
     def revise(pid:str,req:Revise):
@@ -324,12 +368,53 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
             db.execute('UPDATE prepared_films SET payload=? WHERE project_id=?',(json.dumps(data,ensure_ascii=False),pid))
             return snapshot(db,pid)
 
+    @app.post(route+'/reissue')
+    def reissue(pid:str,req:Reissue,background:BackgroundTasks):
+        current=settings()
+        require(backend().activeBackend=='api' and current.configured, '当前视频服务尚未就绪，请联系管理员。')
+        profile=happywan.selected(root,current.baseUrl,current.model)
+        require(profile and (hosted_assets.enabled(root) or providers.automatic(root,current.baseUrl)), '请检查视频模型和素材库设置')
+        with connect(path) as db:
+            db.execute('BEGIN IMMEDIATE')
+            data,bid=load(db,pid)
+            require(bid and bid==req.batch,'制作批次已变化')
+            status=production.progress(db,pid)
+            require(status and status['batchId']==bid and not status['active'] and not status['unknown'],
+                    '请先等待本批结束并核对所有回执')
+            require(not db.execute('SELECT 1 FROM video_batch_holds WHERE batch_id=?',(bid,)).fetchone(),'本批已暂停')
+            jobs=[]
+            total=0
+            for item,old in req.confirmedRefunds.items():
+                row=db.execute("""SELECT j.*,r.profile,r.estimate_fen FROM video_generation_jobs j
+                    JOIN api_video_requests r ON j.id=r.job_id WHERE j.project_id=? AND j.batch_id=?
+                    AND j.plan_item_id=? AND j.status='failed' AND j.backend='api' AND j.provider_task_id!=''
+                    AND r.attempts=1 AND r.pending=0""",(pid,bid,item)).fetchone()
+                require(row and receipt_hash(row['provider_task_id'])==old,'原单不符或已补交')
+                production.assert_known(db,pid,{item})
+                require(profile==happywan.Profile.model_validate_json(row['profile']) and
+                        profile.price(row['seconds'])==row['estimate_fen'],'原单模型或报价已变化')
+                total+=row['estimate_fen']
+                jobs.append(row)
+            require(total==req.expectedFen, '补交费用已变化')
+            db.execute("""CREATE TABLE IF NOT EXISTS prepared_reissues(
+                job_id TEXT PRIMARY KEY REFERENCES video_generation_jobs(id) ON DELETE CASCADE,
+                previous_receipt TEXT NOT NULL, previous_error TEXT, confirmed_fen INTEGER, stamp TEXT)""")
+            for row in jobs:
+                db.execute('INSERT INTO prepared_reissues VALUES(?,?,?,?,?)',
+                    (row['id'],row['provider_task_id'],row['error'],row['estimate_fen'],now()))
+                db.execute('UPDATE api_video_requests SET attempts=attempts+1 WHERE job_id=?',(row['id'],))
+                db.execute("""UPDATE video_generation_jobs SET status='queued',provider_task_id='',error='',
+                    result_url='',cost=NULL,attempt_count=attempt_count+1,updated_at=? WHERE id=?""",(now(),row['id']))
+            result=snapshot(db,pid)
+        background.add_task(run,bid)
+        return result
+
     @app.post(route+'/start')
     def start(pid:str,req:Launch,background:BackgroundTasks):
         current=settings()
-        require(backend().activeBackend=='api' and current.configured,'请先配置 API 视频模型')
+        require(backend().activeBackend=='api' and current.configured,'当前视频服务尚未就绪，请联系管理员。')
         profile=happywan.selected(root,current.baseUrl,current.model)
-        require(profile,'请先设置视频计价')
+        require(profile,'视频报价尚未配置，请联系管理员。')
         bid=str(uuid4())
         with connect(path) as db:
             data=editable(db,pid,req.revision)
@@ -339,7 +424,20 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
             price=sum(profile.price(c.seconds) for c in todo)
             require(price==req.expectedFen and snapshot(db,pid)['model']==profile.model,'模型或报价变化')
             require(all(profile.minSeconds<=c.seconds<=profile.maxSeconds and len(c.images)<=profile.maxImages for c in todo),'请核对模型时长和图片数量限制')
-            if todo:happywan.reserve(db,root,price)
+            if todo and (library_only or hosted_assets.enabled(root)) and not providers.automatic(root,current.baseUrl):
+                try:
+                    hosted_assets.policy(root,current.baseUrl)
+                    names={n for c in todo for n in c.images}
+                    names.update(v.file for v in pack.voices if any(v.name in c.speakers for c in todo))
+                    _,missing=hosted_assets.inventory(root,pid,{n:resolve(folder(pid),data['media'][n]) for n in names})
+                    require(not missing, f'素材库还需绑定 {len(missing)} 项，本次未提交')
+                except (OSError, ValueError, RuntimeError, KeyError):
+                    raise HTTPException(409,'平台素材库尚未就绪，请联系管理员。未提交生成任务。')
+            if todo:
+                try:
+                    providers.check(providers.policy(root,current.baseUrl),[],any(c.speakers for c in todo))
+                except ValueError as exc:
+                    raise HTTPException(409,str(exc)) from None
             production.register(db,pid,bid,now())
             voices={v.name:v for v in pack.voices}
             for i,c in enumerate(pack.clips,1):
@@ -349,6 +447,7 @@ def register(app,path,root,connect,now,settings,backend,run,credentials,transpor
                 if c.video:
                     src=resolve(folder(pid),data['media'][c.video])
                     dest=root/'generated'/pid/'videos'/(jid+'.mp4')
+                    require(project_media.safe_folder(dest.parent, creating=True), '请检查项目视频目录')
                     dest.parent.mkdir(exist_ok=True)
                     shutil.copyfile(src,dest)
                     url=f'/api/projects/{pid}/videos/{jid}/content'

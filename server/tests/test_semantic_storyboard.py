@@ -4,7 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 from server.semantic_storyboard import semantic_blueprints,spoken_parts,visible_body_findings
 from server.app import ScreenplayEpisode,StoryboardGroup,compile_storyboard_group_prompt
-from server.quick_storyboard import compile_quick_groups
+from server.tests.legacy_boards import compile_quick_groups
 from server.tests.test_longform import episode,app_for
 from server.tests.test_one_click_video import seed_video,VideoModel
 
@@ -115,7 +115,7 @@ def test_h3_jobs_and_cloud_request_follow_semantic_lengths_not_fixed_fifteen(tmp
             board=StoryboardPayload(segmentationVersion='semantic-v2',episodeNumber=1,episodeTitle=ep['title'],styleBible='synthetic',groups=groups,continuityNotes=['原话连续'])
             db.execute('update project_storyboards set payload=?,total_seconds=22 where project_id=?',(board.model_dump_json(),pid))
         plan=client.get(prefix+'/video-plan').json();response=client.post(prefix+'/video-plan/queue',json=request(plan));assert response.status_code==200,response.text
-        with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:assert [x[0] for x in db.execute('select seconds from video_generation_jobs order by created_at,id')]==[10,12]
+        with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:assert [x[0] for x in db.execute('select seconds from video_generation_jobs order by created_at, rowid')]==[10,12]
         fn,args,kw=work.pop();fn(*args,**kw)
         assert len(model.prompts)==2
         assert [x['prompt']['1']['inputs']['length'] for x in model.prompts]==[10,12]

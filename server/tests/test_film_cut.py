@@ -89,9 +89,9 @@ def test_changed_quote_and_unknown_receipt_never_charge(tmp_path, synthetic_medi
         base, _, first, cut = setup_cut(c, tmp_path)
         url = base + "/film/finish"
         config = tmp_path/"video-catalog.json"
-        catalog = json.loads(config.read_text())
+        catalog = json.loads(config.read_text(encoding='utf-8'))
         catalog["models"][0]["perClipFen"] += 1
-        config.write_text(json.dumps(catalog))
+        config.write_text(json.dumps(catalog), encoding='utf-8')
         assert c.post(url, json=dict(fingerprint=cut["fingerprint"], acceptCharges=True)).status_code == 409
         with sqlite3.connect(tmp_path/"mingyan.sqlite3") as db:
             db.execute("UPDATE video_generation_jobs SET status='failed',plan_item_id=? WHERE id=?",

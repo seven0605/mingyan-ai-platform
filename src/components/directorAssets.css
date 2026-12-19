@@ -1,0 +1,56 @@
+.asset-page{--dr-muted:#adb1c2;--dr-line:#30313e}
+.dr-picture-check>span{flex:1 1 300px}
+.dr-picture-check{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 18px;margin-top:12px;padding:8px 12px;color:var(--dr-muted);font-size:13px;line-height:1.6;background:#1a1b26;border:1px solid var(--dr-line);border-radius:8px}
+.dr-picture-check[data-warning=true]{color:#ffcf98;background:#271f1a;border-color:#705437}
+.dr-picture-check .text-action{flex-shrink:0;margin:0;min-height:32px}
+.da-gallery{background:#161823;border:1px solid #3e4050;border-radius:11px;margin-top:12px;padding:13px 16px;font-size:13px;line-height:1.5;color:var(--dr-muted)}
+.da-gallery header,.da-filter,.da-filter label,.da-editor-hint{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+.da-gallery header strong{font-size:15px;color:#f2f3fd;margin-right:3px}
+.da-gallery button,.da-filter label,.da-filter select{color:#dcdcef;font:inherit;background:#212333;border:1px solid #454759;border-radius:7px;padding:6px 10px;min-height:34px;cursor:pointer}
+.da-gallery .da-toggle{margin-left:auto;color:#cdc7ff}
+.da-filter{margin-top:12px}
+.da-filter label{cursor:text;flex-wrap:nowrap;min-width:0;flex:1 1 170px}
+.da-filter input{background:none;min-width:0;flex:1;color:#f0eefc;font:inherit;border:none;padding:0}
+.da-filter label:focus-within{outline:2px solid #a9a0ff}
+.da-gallery p{margin:10px 0}
+.da-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(138px,100%),1fr));gap:10px;max-height:420px;overflow-y:auto;padding:3px}
+.da-grid .da-card{display:flex;flex-direction:column;text-align:left;padding:0 0 10px;gap:3px;align-items:stretch;overflow:hidden;min-width:0;background:#1c1e2a;min-height:auto}
+.da-photo{position:relative;display:grid;place-items:center;aspect-ratio:16/10;background:#0d0e16;color:#9599ad}
+.da-photo img{position:absolute;width:100%;height:100%;object-fit:contain}
+.da-photo .da-face{bottom:5px;right:5px;border-radius:50%;border:1px solid #e1d8fc;width:37px;height:37px;object-fit:cover}
+.da-photo>span{position:absolute;top:5px;left:5px;color:#eceef6;background:#10111acc;padding:1px 6px;border-radius:4px;font-size:11px}
+.da-card strong,.da-card small{margin:0 10px;overflow-wrap:anywhere;font-size:12px;color:var(--dr-muted)}
+.da-card strong{display:flex;justify-content:space-between;font-size:14px;color:#f1effd;margin-top:4px}
+.da-card svg{flex:none}
+.da-gallery button[aria-pressed=true],.da-gallery button:hover,.da-grid button[data-active=true]{background:#2c2947;border-color:#9585ff}
+.da-gallery .da-warn,.da-editor-hint span{color:#ffcd96}
+.da-gallery .da-ok{color:#8cddc5}
+.da-editor-hint{padding:10px 18px;color:var(--dr-muted);font-size:13px;line-height:1.6;border-bottom:1px solid var(--dr-line)}
+.da-editor-hint .text-action{margin:0 0 0 auto;flex:none}
+.da-gallery,.asset-editor{scroll-margin-top:18px}
+@media(max-width:600px){
+  .da-gallery{padding:10px}
+  .da-grid{gap:7px;grid-template-columns:repeat(2,minmax(0,1fr))}
+  .da-filter{gap:6px}
+  .da-gallery button{padding:6px 8px}
+  .da-gallery .da-toggle{margin-left:0}
+}
+
+.dr-picture-check .da-boards{display:flex;align-items:center;gap:8px 14px;justify-content:space-between;flex-wrap:wrap;width:100%;border-top:1px solid #ffffff26;padding-top:7px}
+@media(min-width:601px){
+  .da-grid[data-few=true]{grid-template-columns:repeat(auto-fit,minmax(min(190px,100%),1fr))}
+  .da-grid[data-few=true] .da-tile{max-width:310px}
+}
+
+.da-range{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px}
+.da-range span{margin-right:auto;color:#dddeec}
+.da-gallery .da-start{color:white;background:#6255d6;border-color:#998bff;font-weight:650;padding:8px 16px}
+.da-gallery .da-start:hover:not(:disabled){background:#7163e8}
+.da-tile{min-width:0;display:flex;flex-direction:column;position:relative;border-radius:8px}
+.da-tile .da-card{flex:1;width:100%}
+.da-gallery .da-single{margin-top:4px;color:#d6d0ff;background:#282640;border-color:#494467;font-weight:600}
+.da-gallery .da-single:hover:not(:disabled){background:#39345d;border-color:#9488ee}
+.da-tile .da-pick{position:absolute;top:7px;right:7px;width:19px;height:19px;margin:0;cursor:pointer;accent-color:#897aff;color-scheme:dark}
+.da-tile[data-marked=true]{outline:2px solid #a095ff;outline-offset:1px}
+.da-gallery button:disabled{opacity:.55;cursor:default}
+.da-confirm-list{max-height:24vh;overflow:auto;line-height:1.8;overflow-wrap:anywhere;background:#11121d;border-radius:7px;padding:10px 14px;color:#efeff7}

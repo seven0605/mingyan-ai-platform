@@ -50,49 +50,19 @@ jobs:
           --workpath build/windows/work
           packaging/mingyan-ai.spec
 
-      - name: Smoke test portable application
+      - name: Validate payload and test extracted application
         shell: pwsh
         run: |
-          $DataDir = Join-Path $env:RUNNER_TEMP "mingyan-portable-data"
-          $env:MINGYAN_DATA_DIR = $DataDir
-          $env:MINGYAN_NO_BROWSER = "1"
-          $env:MINGYAN_PORT = "8765"
-          $StdoutLog = Join-Path $env:RUNNER_TEMP "mingyan-portable.stdout.log"
-          $StderrLog = Join-Path $env:RUNNER_TEMP "mingyan-portable.stderr.log"
-          $Process = Start-Process "build\windows\dist\MingyanAI\MingyanAI.exe" -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru
-          try {
-            $Ready = $false
-            $LastProbeError = $null
-            for ($Attempt = 0; $Attempt -lt 120; $Attempt++) {
-              $Process.Refresh()
-              if ($Process.HasExited) {
-                Get-Content $StdoutLog -ErrorAction SilentlyContinue
-                Get-Content $StderrLog -ErrorAction SilentlyContinue
-                throw "Portable application exited with code $($Process.ExitCode)"
-              }
-              try {
-                $Health = Invoke-RestMethod "http://127.0.0.1:8765/api/health" -TimeoutSec 1
-                $HomeResponse = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8765/" -TimeoutSec 1
-                if ($Health.status -eq "ok" -and $HomeResponse.StatusCode -eq 200) {
-                  $Ready = $true
-                  break
-                }
-              } catch {
-                $LastProbeError = $_
-                Start-Sleep -Milliseconds 500
-              }
-            }
-            if (-not $Ready) {
-              Write-Host "Last health probe error: $LastProbeError"
-              Get-Content $StdoutLog -ErrorAction SilentlyContinue
-              Get-Content $StderrLog -ErrorAction SilentlyContinue
-              throw "Portable application failed its health check"
-            }
-          } finally {
-            if (-not $Process.HasExited) {
-              Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-            }
-          }
+          $BuildDir = (Resolve-Path "build\windows\dist\MingyanAI").Path
+          $BuildId = "ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $BuildInfo = [ordered]@{ version = $env:APP_VERSION; buildId = $BuildId; platform = "windows-x64"; testBuild = $true; builtAt = (Get-Date).ToString("o") }
+          $BuildInfo | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $BuildDir "WindowsBuild.json") -Encoding UTF8
+          $Portable = Join-Path $env:RUNNER_TEMP "MingyanAI-$BuildId.zip"
+          $Extracted = Join-Path $env:RUNNER_TEMP "便携版 验收"
+          python -m scripts.windows_payload $BuildDir $BuildId $Portable "build\windows\uninstall-files.nsh"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath $Portable -DestinationPath $Extracted
+          & .\scripts\test-windows-offline.ps1 -ExePath (Join-Path $Extracted "MingyanAI\MingyanAI.exe") -ExpectedVersion $env:APP_VERSION
 
       - name: Install NSIS
         run: choco install nsis --no-progress -y
@@ -104,7 +74,8 @@ jobs:
           $BuildDir = (Resolve-Path "build\windows\dist\MingyanAI").Path
           $OutputFile = Join-Path $PWD "build\windows\release\MingyanAI-$env:APP_VERSION-Setup.exe"
           $MakeNsis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
-          & $MakeNsis "/DAPP_VERSION=$env:APP_VERSION" "/DAPP_VERSION_NUM=$env:APP_VERSION_NUM" "/DBUILD_DIR=$BuildDir" "/DOUTPUT_FILE=$OutputFile" "packaging\windows\installer.nsi"
+          $UninstallList = (Resolve-Path "build\windows\uninstall-files.nsh").Path
+          & $MakeNsis "/DAPP_VERSION=$env:APP_VERSION" "/DAPP_VERSION_NUM=$env:APP_VERSION_NUM" "/DBUILD_DIR=$BuildDir" "/DUNINSTALL_LIST=$UninstallList" "/DOUTPUT_FILE=$OutputFile" "packaging\windows\installer.nsi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test installed application
@@ -115,48 +86,14 @@ jobs:
           if ($InstallProcess.ExitCode -ne 0) { throw "Installer returned $($InstallProcess.ExitCode)" }
           $InstalledExe = Join-Path $env:LOCALAPPDATA "Programs\MingyanAI\MingyanAI.exe"
           if (-not (Test-Path $InstalledExe)) { throw "Installed executable was not found" }
-          $env:MINGYAN_DATA_DIR = Join-Path $env:RUNNER_TEMP "mingyan-installed-data"
-          $env:MINGYAN_NO_BROWSER = "1"
-          $env:MINGYAN_PORT = "8766"
-          $StdoutLog = Join-Path $env:RUNNER_TEMP "mingyan-installed.stdout.log"
-          $StderrLog = Join-Path $env:RUNNER_TEMP "mingyan-installed.stderr.log"
-          $Process = Start-Process $InstalledExe -RedirectStandardOutput $StdoutLog -RedirectStandardError $StderrLog -PassThru
-          try {
-            $Ready = $false
-            $LastProbeError = $null
-            for ($Attempt = 0; $Attempt -lt 120; $Attempt++) {
-              $Process.Refresh()
-              if ($Process.HasExited) {
-                Get-Content $StdoutLog -ErrorAction SilentlyContinue
-                Get-Content $StderrLog -ErrorAction SilentlyContinue
-                throw "Installed application exited with code $($Process.ExitCode)"
-              }
-              try {
-                $Health = Invoke-RestMethod "http://127.0.0.1:8766/api/health" -TimeoutSec 1
-                if ($Health.status -eq "ok") {
-                  $Ready = $true
-                  break
-                }
-              } catch {
-                $LastProbeError = $_
-                Start-Sleep -Milliseconds 500
-              }
-            }
-            if (-not $Ready) {
-              Write-Host "Last health probe error: $LastProbeError"
-              Get-Content $StdoutLog -ErrorAction SilentlyContinue
-              Get-Content $StderrLog -ErrorAction SilentlyContinue
-              throw "Installed application failed its health check"
-            }
-          } finally {
-            if (-not $Process.HasExited) {
-              Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
-            }
-          }
+          & .\scripts\test-windows-offline.ps1 -ExePath $InstalledExe -ExpectedVersion $env:APP_VERSION
+          $Canary = Join-Path (Split-Path -Parent $InstalledExe) "_internal\验收保留文件.txt"
+          Set-Content -LiteralPath $Canary -Value "preserve" -Encoding UTF8
           $Uninstaller = Join-Path $env:LOCALAPPDATA "Programs\MingyanAI\Uninstall.exe"
           $UninstallProcess = Start-Process $Uninstaller -ArgumentList "/S" -Wait -PassThru
           if ($UninstallProcess.ExitCode -ne 0) { throw "Uninstaller returned $($UninstallProcess.ExitCode)" }
           if (Test-Path $InstalledExe) { throw "Installed files were not removed" }
+          if (-not (Test-Path -LiteralPath $Canary)) { throw "Uninstaller removed unrelated user content" }
 
       - uses: actions/upload-artifact@v4
         with:

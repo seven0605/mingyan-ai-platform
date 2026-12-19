@@ -17,7 +17,7 @@ from fastapi import BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from server.video_continuation import reused_jobs
-from server import film_cut
+from server import film_cut, project_media
 
 
 class ExportRequest(BaseModel):
@@ -194,10 +194,19 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
     def media_path(project_id,kind,identifier):
         try:UUID(project_id);UUID(identifier)
         except ValueError:raise HTTPException(404,'本地素材不存在')
-        base=(Path(data_dir)/'generated').resolve()
-        path=base/project_id/kind/(identifier+'.mp4')
-        if not path.resolve().is_relative_to(base/project_id):
-            raise HTTPException(409,'素材路径无效')
+        return Path(data_dir)/'generated'/project_id/kind/(identifier+'.mp4')
+
+    def present(path):
+        return bool(project_media.size(path, path.parent.parent))
+
+    def valid_result(path, result):
+        expected = (result or {}).get("sha256")
+        return present(path) and (not expected or project_media.matches(path, expected=expected, cached=True))
+
+    def output_path(project_id, identifier):
+        path = media_path(project_id, 'exports', identifier)
+        if not project_media.safe_folder(path.parent, creating=True) or path.is_symlink():
+            raise HTTPException(409, '素材路径无效')
         return path
 
     def batch_info(connection,project_id,batch_id,with_hash=False):
@@ -226,7 +235,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             reasons.append('本批因质量问题暂停，暂不作为成片导出')
         for _,row in ordered:
             path=media_path(project_id,'videos',row['id'])
-            if row['status']=='completed' and not path.is_file():reasons.append(row['plan_item_id']+' 的本地视频缺失')
+            if row['status']=='completed' and not present(path):reasons.append(row['plan_item_id']+' 的本地视频缺失')
             clips.append(dict(id=row['id'],planItemId=row['plan_item_id'],title=row['title'],
                               sha256=None))
         if with_hash and not reasons:
@@ -250,7 +259,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
 
     def public(row):
         payload=json.loads(row['payload'])
-        available = row['status']=='completed' and media_path(row['project_id'],'exports',row['id']).is_file()
+        available = row['status']=='completed' and present(media_path(row['project_id'],'exports',row['id']))
         return dict(id=row['id'],projectId=row['project_id'],batchId=row['batch_id'],status=row['status'],
                     createdAt=row['created_at'],updatedAt=row['updated_at'],
                     stage=payload['stage'],completedClips=payload.get('completedClips',0),clipCount=len(payload['clips']),
@@ -260,7 +269,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                               durationSeconds=item["durationSeconds"],
                               downloadUrl=f"/api/projects/{row['project_id']}/exports/{row['id']}/episodes/{item['episodeNumber']}/content")
                               for item in payload.get("episodes", []) if row["status"]=="completed"
-                              and media_path(row["project_id"],"exports",item["fileId"]).is_file()],
+                              and present(media_path(row["project_id"],"exports",item["fileId"]))],
                     downloadUrl=f"/api/projects/{row['project_id']}/exports/{row['id']}/content" if available else None)
 
     def run(export_id,project_id):
@@ -279,7 +288,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                 update('running','正在核对本地片段')
                 paths=[media_path(project_id,'videos',clip['id']) for clip in payload['clips']]
                 def unchanged():
-                    if any(not path.is_file() or file_hash(path)!=clip['sha256'] for path,clip in zip(paths,payload['clips'])):
+                    if any(not present(path) or file_hash(path)!=clip['sha256'] for path,clip in zip(paths,payload['clips'])):
                         raise RuntimeError('输入视频已变化或缺失，请刷新批次后重新导出。')
                 unchanged()
                 with connect(database_path) as connection:
@@ -287,11 +296,11 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                     if not info['ready']:raise RuntimeError('；'.join(info['reasons']))
                     if info["clips"] != payload["clips"]:
                         raise RuntimeError("原批次已改变，停止恢复。")
-                destination=media_path(project_id,'exports',export_id)
+                destination=output_path(project_id,export_id)
                 destination.parent.mkdir(parents=True,exist_ok=True)
                 work=Path(tempfile.mkdtemp(prefix='work-',dir=destination.parent))
                 output,result=render_episodes(paths,work,payload,
-                    lambda identifier:media_path(project_id,"exports",identifier),
+                    lambda identifier:output_path(project_id,identifier),
                     lambda done,step,stage:update('running',stage,done,completedSteps=step))
                 unchanged()
                 with connect(database_path) as connection:
@@ -300,6 +309,9 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
                     if final_info["clips"] != payload["clips"]:
                         raise RuntimeError("批次镜头已改变，未发布成片。")
                 output.replace(destination)
+                # Drop temporary episode links before publishing their URLs.
+                shutil.rmtree(work)
+                work = None
                 update('completed','导出完成',len(paths),completedSteps=len(paths)+2,result={**result,'sha256':file_hash(destination)},error='')
             except Exception as error:
                 message=str(error) if isinstance(error,RuntimeError) else '本地导出失败，请检查片段能否播放、磁盘空间及处理组件后重试。'
@@ -316,7 +328,13 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             version='mp4-episodes-v2' if multi else 'mp4-normalize-v1'
             fingerprint=hashlib.sha256(json.dumps(dict(version=version,clips=info['clips']),sort_keys=True).encode()).hexdigest()
             for row in connection.execute("SELECT * FROM local_video_exports WHERE project_id=? AND fingerprint=? AND status IN ('queued','running','completed') ORDER BY created_at DESC",(project_id,fingerprint)):
-                if row['status']!='completed' or media_path(project_id,'exports',row['id']).is_file():return public(row)
+                if row["status"] != "completed":
+                    return public(row)
+                existing = json.loads(row["payload"])
+                if (valid_result(media_path(project_id, "exports", row["id"]), existing.get("result"))
+                        and all(valid_result(media_path(project_id, "exports", item["fileId"]), item)
+                                for item in existing.get("episodes", []))):
+                    return public(row)
             export_id=str(uuid4());now=stamp();payload=dict(clips=info['clips'],stage='等待本地导出',completedClips=0,error='',retryOf=retry_of,
                                       autoResume=bool(info['autoExportRequested'] and not retry_of), resumeCount=0)
             if retry_of:
@@ -414,7 +432,7 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             for item in json.loads(row[0]).get("episodes", []):
                 if item["episodeNumber"]!=episode:continue
                 path=media_path(project_id,"exports",item["fileId"])
-                if path.is_file():
+                if valid_result(path, item):
                     return FileResponse(path,media_type="video/mp4",
                         filename=f"mingyan-{export_id}-E{episode:03}.mp4" if download else None)
         raise HTTPException(404,"本项目分集成片不存在")
@@ -425,7 +443,8 @@ def register_local_exports(app,database_path,data_dir,connect,stamp):
             row=connection.execute("SELECT * FROM local_video_exports WHERE project_id=? AND id=? AND status='completed'",(project_id,export_id)).fetchone()
         if not row:raise HTTPException(404,'本项目成片不存在')
         path=media_path(project_id,'exports',export_id)
-        if not path.is_file():raise HTTPException(404,'本地成片文件缺失，可重新导出')
+        if not valid_result(path, json.loads(row["payload"]).get("result")):
+            raise HTTPException(404, '本地成片缺失或内容已变化，可重新导出')
         return FileResponse(path,media_type='video/mp4',filename=f'mingyan-{export_id}.mp4' if download else None)
 
     return finish_automatic, enqueue

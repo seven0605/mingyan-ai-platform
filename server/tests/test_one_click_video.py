@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi import BackgroundTasks
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 import server.app as app_module
 from server.tests.test_longform import app_for, revision
 from server.tests.test_quick_draft import DirectModel, start_direct
@@ -58,8 +59,8 @@ def seed_video(client, path, count=2):
     with sqlite3.connect(path/'mingyan.sqlite3') as db:
         db.execute('UPDATE project_assets SET payload=? WHERE project_id=?',(json.dumps(lib,ensure_ascii=False),prefix.split('/')[-1]))
     workflow={'1':{'class_type':'MiniMaxH3ReferenceToVideo','inputs':{'prompt':'{{prompt}}','length':'{{seconds}}','width':'{{width}}','height':'{{height}}','ref_images.ref_image_0':['2',0]}},'2':{'class_type':'LoadImage','inputs':{'image':'{{reference_1}}'}}}
-    assert client.put('/api/settings/comfyui-video',json={'baseUrl':'https://cloud.example.invalid','workflowName':'user-selected-workflow','workflowJson':json.dumps(workflow)}).status_code==200
-    assert client.put('/api/settings/video-backend',json={'activeBackend':'comfyui'}).status_code==200
+    assert client.put('/api/settings/comfyui-video', headers=owner_headers(client),json={'baseUrl':'https://cloud.example.invalid','workflowName':'user-selected-workflow','workflowJson':json.dumps(workflow)}).status_code==200
+    assert client.put('/api/settings/video-backend', headers=owner_headers(client),json={'activeBackend':'comfyui'}).status_code==200
     plan=client.get(prefix+'/video-plan').json()
     return prefix,plan,state,lib
 
@@ -87,7 +88,12 @@ def test_one_click_eight_episodes_no_manifest_or_raw_observation_confirmations_a
         before=list(model.network)
         assert client.get(prefix+'/video-plan').status_code==200
         assert model.network==before and not model.compilations and not model.prompts
-        response=client.post(prefix+'/video-plan/queue',json=request(plan));assert response.status_code==200,response.text
+        # Coarse clocks can give every job in this batch the same timestamp.
+        with monkeypatch.context() as clock:
+            timestamp = app_module.utc_now()
+            clock.setattr(app_module, 'utc_now', lambda: timestamp)
+            response=client.post(prefix+'/video-plan/queue',json=request(plan))
+        assert response.status_code==200,response.text
         jobs=response.json();assert len(jobs)==len(plan['items']) and len({job['batchId'] for job in jobs})==1
         assert all(job['status']=='queued' for job in jobs)
         assert not model.compilations and not model.prompts and len(work)==1
@@ -156,7 +162,7 @@ def test_compilation_failure_pauses_tail_and_successful_prompt_is_reused_on_retr
         model.fail_compile=2
         fn,args,kwargs=work.pop();fn(*args,**kwargs)
         with sqlite3.connect(tmp_path/'mingyan.sqlite3') as db:
-            rows=db.execute('select status from video_generation_jobs order by created_at,id').fetchall()
+            rows=db.execute('select status from video_generation_jobs order by created_at, rowid').fetchall()
             assert rows[0][0]=='completed' and rows[1][0]=='failed' and all(r[0]=='interrupted' for r in rows[2:])
             assert db.execute("select count(*) from video_prompt_snapshots where status='compiled'").fetchone()[0]==1
         assert len(model.prompts)==1 and len(model.compilations)==2
@@ -262,11 +268,11 @@ def test_unavailable_text_channel_is_free_checked_before_queue_and_preserves_fai
         prefix,plan,_,_=seed_video(client,tmp_path,2)
         result=client.post(prefix+'/video-plan/queue',json=request(plan));assert result.status_code==409 and '渠道' in result.json()['detail']
         assert not work and not generate_attempts
-        assert client.get('/api/settings/text-model/availability').json()['available'] is False
+        assert client.get('/api/settings/text-model/availability', headers=owner_headers(client)).json()['available'] is False
         assert not any(t['type']=='video' for t in client.get(prefix+'/tasks').json())
         # Once the channel is available, the same submission can be queued.
         unavailable[0]=False
-        assert client.get('/api/settings/text-model/availability?refresh=true').json()['available'] is True
+        assert client.get('/api/settings/text-model/availability?refresh=true', headers=owner_headers(client)).json()['available'] is True
         response=client.post(prefix+'/video-plan/queue',json=request(plan));assert response.status_code==200
         fn,args,kw=work.pop();fn(*args,**kw)
         before=client.get(prefix+'/tasks').json();failed=next(t for t in before if t['status']=='failed')

@@ -291,13 +291,13 @@ export function SyncSettings() {
         <aside className="credential-note sync-note">
           <div className="credential-note-icon"><ShieldCheck size={23} /></div>
           <h2>安全的快照同步</h2>
-          <p>平台不会直接在云盘里打开 SQLite，而是先生成完整快照，再原子替换，避免同步到一半造成数据库损坏。</p>
-          <p className="credential-test-note">API 密钥不会上传云盘。你只需在每台电脑首次使用时分别填写一次。</p>
+          <p>明琰会先在本机生成项目快照，移除模型配置和 ComfyUI 工作流，再写入同步目录。</p>
+          <p className="credential-test-note">获取其他设备的快照会保留本机的服务地址、密钥和工作流。新设备需要管理员单独配置。</p>
           <dl>
             <div><dt>本机状态</dt><dd>{status?.dirty ? "有待同步修改" : "已与快照一致"}</dd></div>
             <div><dt>本机设备</dt><dd>{status?.deviceName || "正在读取"}</dd></div>
             <div><dt>同步内容</dt><dd>项目、图片、视频</dd></div>
-            <div><dt>不上传</dt><dd>API 密钥</dd></div>
+            <div><dt>仅本机</dt><dd>模型配置、工作流与密钥</dd></div>
           </dl>
         </aside>
       </div>

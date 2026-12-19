@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from server.app import (AssetItem, AssetImageVersion, AssetLibraryPayload, ScreenplayEpisode,
     StoryboardGroup, StoryboardPayload, storyboard_group_blueprints, validate_storyboard_structure,
     compile_storyboard_group_prompt, build_video_plan_items)
-from server.quick_storyboard import compile_quick_groups
+from server.tests.legacy_boards import compile_quick_groups
 from server.tests.test_longform import episode, app_for, revision
 from server.tests.test_quick_draft import DirectModel, start_direct
 

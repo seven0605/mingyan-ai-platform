@@ -1,14 +1,14 @@
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 
 project_root = Path.cwd()
-datas = [
-    (str(project_root / "server" / "canvas"), "server/canvas"),
-    (str(project_root / "dist"), "dist"),
-    (str(project_root / "server" / "prompts"), "server/prompts"),
-]
+sys.path.insert(0, str(project_root))
+from scripts.windows_payload import runtime_files
+
+datas = [(str(path), Path(name).parent.as_posix()) for name, path in runtime_files(project_root).items()]
 binaries = []
 hiddenimports = collect_submodules("keyring.backends")
 

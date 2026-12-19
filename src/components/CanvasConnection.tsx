@@ -71,7 +71,7 @@ export function CanvasConnection({projects,project,frame,url}:Props){
         :<>
           <label>允许画布 AI 读取的项目
             <select value={selected} onChange={e=>setProjectId(e.target.value)} disabled={pending}>
-              {!projects.length&&<option value="">请先创建明琰项目</option>}
+              {!selected&&<option value="">{projects.length?"请选择明琰项目":"请先创建明琰项目"}</option>}
               {projects.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </label>

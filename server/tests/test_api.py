@@ -6,6 +6,7 @@ import time
 
 import httpx
 from fastapi.testclient import TestClient
+from server.tests.owner import owner_headers
 
 from server.app import (
     VideoProductionPlanItem,
@@ -89,7 +90,7 @@ class FakeAssetTunnel:
         return 1
 
 
-def test_storyboard_prompt_contains_live_action_v5_rules() -> None:
+def test_storyboard_prompt_defaults_to_v8_with_platform_contract() -> None:
     messages = build_storyboard_messages(
         {"episodeNumber": 2},
         [{"index": 1}],
@@ -98,8 +99,10 @@ def test_storyboard_prompt_contains_live_action_v5_rules() -> None:
         24,
     )
     system_prompt = messages[0]["content"]
-    assert "5—7个微镜头" in system_prompt
-    assert "FACS可见动作" in system_prompt
+    from server.director_skills import builtin
+    assert builtin("v8")[0]["name"] in messages[1]["content"]
+    assert "storyboard-v8" in messages[1]["content"]
+    assert "真人短剧V5" not in system_prompt
     assert "同一角色的服装描述跨组必须逐字一致" in system_prompt
     assert "无背景音乐、无BGM、无配乐" in system_prompt
     assert "当前组唯一允许出镜的角色名单" in system_prompt
@@ -420,7 +423,7 @@ def test_comfyui_h3_connector_runs_workflow_and_downloads_video(tmp_path: Path) 
         )
     ) as client:
         saved = client.put(
-            "/api/settings/comfyui-video",
+            "/api/settings/comfyui-video", headers=owner_headers(client),
             json={
                 "baseUrl": "https://h3.example.com/",
                 "workflowName": "H3 15秒测试工作流",
@@ -432,11 +435,11 @@ def test_comfyui_h3_connector_runs_workflow_and_downloads_video(tmp_path: Path) 
         assert saved.json()["configured"] is True
         assert saved.json()["workflowConfigured"] is True
         assert saved.json()["allowInsecureTls"] is True
-        tested = client.post("/api/settings/comfyui-video/test")
+        tested = client.post("/api/settings/comfyui-video/test", headers=owner_headers(client))
         assert tested.status_code == 200
         assert tested.json()["model"] == "MiniMax H3"
         selected = client.put(
-            "/api/settings/video-backend", json={"activeBackend": "comfyui"}
+            "/api/settings/video-backend", headers=owner_headers(client), json={"activeBackend": "comfyui"}
         )
         assert selected.status_code == 200
         assert selected.json()["configured"] is True
@@ -1034,12 +1037,12 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
 
         assert client.get("/api/projects").json() == []
 
-        empty_settings = client.get("/api/settings/text-model")
+        empty_settings = client.get("/api/settings/text-model", headers=owner_headers(client))
         assert empty_settings.status_code == 200
         assert empty_settings.json()["configured"] is False
 
         configured = client.put(
-            "/api/settings/text-model",
+            "/api/settings/text-model", headers=owner_headers(client),
             json={
                 "baseUrl": "https://example.com/v1/",
                 "model": "example-chat",
@@ -1058,18 +1061,18 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert "apiKey" not in configured.json()
         assert credentials.values["text-model-api-key"] == "secret-not-for-sqlite"
 
-        connection = client.post("/api/settings/text-model/test")
+        connection = client.post("/api/settings/text-model/test", headers=owner_headers(client))
         assert connection.status_code == 200
         assert connection.json()["connected"] is True
         assert connection.json()["model"] == "example-chat"
         assert "鉴权成功" in connection.json()["message"] and "未提供免费渠道预检" in connection.json()["message"]
 
-        empty_image_settings = client.get("/api/settings/image-model")
+        empty_image_settings = client.get("/api/settings/image-model", headers=owner_headers(client))
         assert empty_image_settings.status_code == 200
         assert empty_image_settings.json()["configured"] is False
 
         configured_image = client.put(
-            "/api/settings/image-model",
+            "/api/settings/image-model", headers=owner_headers(client),
             json={
                 "baseUrl": "https://example.com/v1/",
                 "model": "tt-image-2.5",
@@ -1089,18 +1092,18 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert "apiKey" not in configured_image.json()
         assert credentials.values["image-model-api-key"] == "image-secret-not-for-sqlite"
 
-        image_connection = client.post("/api/settings/image-model/test")
+        image_connection = client.post("/api/settings/image-model/test", headers=owner_headers(client))
         assert image_connection.status_code == 200
         assert image_connection.json()["connected"] is True
         assert image_connection.json()["model"] == "tt-image-2.5"
         assert "未生成图片" in image_connection.json()["message"]
 
-        empty_video_settings = client.get("/api/settings/video-model")
+        empty_video_settings = client.get("/api/settings/video-model", headers=owner_headers(client))
         assert empty_video_settings.status_code == 200
         assert empty_video_settings.json()["configured"] is False
 
         configured_video = client.put(
-            "/api/settings/video-model",
+            "/api/settings/video-model", headers=owner_headers(client),
             json={
                 "baseUrl": "https://shuikule.top/v1/",
                 "model": "BD Seedance2.5",
@@ -1120,13 +1123,13 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert "apiKey" not in configured_video.json()
         assert credentials.values["video-model-api-key"] == "video-secret-not-for-sqlite"
 
-        video_connection = client.post("/api/settings/video-model/test")
+        video_connection = client.post("/api/settings/video-model/test", headers=owner_headers(client))
         assert video_connection.status_code == 200
         assert video_connection.json()["connected"] is True
         assert video_connection.json()["model"] == "BD Seedance2.5"
         assert "未生成视频" in video_connection.json()["message"]
 
-        tunnel_status = client.get("/api/settings/asset-tunnel")
+        tunnel_status = client.get("/api/settings/asset-tunnel", headers=owner_headers(client))
         assert tunnel_status.status_code == 200
         assert tunnel_status.json()["provider"] == "cloudflare-quick-tunnel"
         assert tunnel_status.json()["running"] is False
@@ -1320,9 +1323,13 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
             "groups"
         ][0]["purpose"] == "人工调整后的镜头组目的"
 
+        assert client.post(
+            f"/api/projects/{project['id']}/storyboards/1",
+            json={"targetModel": "sora-2", "aspectRatio": "9:16"},
+        ).status_code == 409
         invalid_storyboard = True
         failed_storyboard = client.post(
-            f"/api/projects/{project['id']}/storyboards/1",
+            f"/api/projects/{project['id']}/storyboards/2",
             json={"targetModel": "sora-2", "aspectRatio": "9:16"},
         )
         assert failed_storyboard.status_code == 502
@@ -1785,13 +1792,13 @@ def test_project_lifecycle_persists(tmp_path: Path) -> None:
         assert restored_video_plan["selectedItemIds"] == selected_video_ids
         assert restored_video_plan["referenceImageIds"] == reference_image_ids
         assert restored_video_plan["current"] is False
-        settings = client.get("/api/settings/text-model").json()
+        settings = client.get("/api/settings/text-model", headers=owner_headers(client)).json()
         assert settings["configured"] is True
         assert settings["model"] == "example-chat"
-        image_settings = client.get("/api/settings/image-model").json()
+        image_settings = client.get("/api/settings/image-model", headers=owner_headers(client)).json()
         assert image_settings["configured"] is True
         assert image_settings["model"] == "tt-image-2.5"
-        video_settings = client.get("/api/settings/video-model").json()
+        video_settings = client.get("/api/settings/video-model", headers=owner_headers(client)).json()
         assert video_settings["configured"] is True
         assert video_settings["model"] == "BD Seedance2.5"
 
@@ -1803,9 +1810,12 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
     active_requests = 0
     max_active_requests = 0
     request_lock = threading.Lock()
+    initial_pair = threading.Barrier(2, timeout=5)
 
     def model_handler(request: httpx.Request) -> httpx.Response:
         nonlocal active_requests, max_active_requests, retry_enabled
+        if request.url.path == "/v1/models":
+            return httpx.Response(200,json={"data":[{"id":"tt-image-2.5"}]})
         if request.url.host == "cdn.example.com":
             return httpx.Response(
                 200,
@@ -1818,9 +1828,12 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
             with request_lock:
                 active_requests += 1
                 max_active_requests = max(max_active_requests, active_requests)
-            time.sleep(0.02)
-            with request_lock:
-                active_requests -= 1
+            try:
+                if not retry_enabled:
+                    initial_pair.wait()
+            finally:
+                with request_lock:
+                    active_requests -= 1
             task_id = (
                 "queue-task-scene"
                 if "场景乙" in payload["prompt"]
@@ -1869,7 +1882,7 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
         )
     ) as client:
         client.put(
-            "/api/settings/image-model",
+            "/api/settings/image-model", headers=owner_headers(client),
             json={
                 "baseUrl": "https://example.com/v1",
                 "model": "tt-image-2.5",
@@ -1942,7 +1955,12 @@ def test_asset_generation_queue_retries_and_resumes(tmp_path: Path) -> None:
         queued = client.post(f"/api/projects/{project['id']}/assets/batch-plan/queue")
         assert queued.status_code == 200
         assert [item["status"] for item in queued.json()] == ["queued", "queued"]
-        assert set(created_prompts) == {"角色甲完整提示词", "场景乙完整提示词"}
+        from server.asset_auto_prompt import templates
+        character_template = templates()["templates"]["character"].replace("{{name}}", "角色甲")
+        assert sorted(created_prompts) == sorted([
+            character_template + "\n\n【补充外观资料，不改变固定版式】\n角色甲完整提示词",
+            "场景乙完整提示词",
+        ])
         assert max_active_requests == 2
 
         tasks = client.get(f"/api/projects/{project['id']}/tasks").json()
